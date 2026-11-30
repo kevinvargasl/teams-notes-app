@@ -1,4 +1,4 @@
-use gpui_kit::base::{SelectableText, StyledExt};
+use gpui_kit::base::{Link, SelectableText, StyledExt};
 use std::{ops::Range, time::Duration};
 
 use gpui_kit::component::{
@@ -32,6 +32,7 @@ use crate::library::{Meeting, Provider, Segment, TranscriptionMode};
 
 const TRANSCRIPT_NOTICE: &str =
     "Transcripción generada con IA. Puede contener errores; consulta el audio para verificarla.";
+const MIN_REFERENCE_GAP_MS: u64 = 15_000;
 
 pub(super) struct TranscriptViewport {
     list: ListState,
@@ -386,19 +387,41 @@ impl Workspace {
                     .overflow_y_scrollbar(),
             )
             .child(
-                regular_button("settings")
-                    .ghost()
-                    .selected(self.preferences)
-                    .when(self.preferences, |button| {
-                        button
-                            .bg(cx.theme().transparent)
-                            .text_color(cx.theme().primary)
-                    })
-                    .icon(Icon::default().path("icons/settings.svg"))
-                    .label("Configuración")
-                    .on_click(
-                        cx.listener(|this, _, window, cx| this.toggle_preferences(window, cx)),
-                    ),
+                v_flex()
+                    .gap_1()
+                    .child(
+                        regular_button("settings")
+                            .ghost()
+                            .selected(self.preferences)
+                            .when(self.preferences, |button| {
+                                button
+                                    .bg(cx.theme().transparent)
+                                    .text_color(cx.theme().primary)
+                            })
+                            .icon(Icon::default().path("icons/settings.svg"))
+                            .label("Configuración")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_preferences(window, cx)
+                            })),
+                    )
+                    .child(
+                        muted(concat!("Versión ", env!("CARGO_PKG_VERSION")), cx)
+                            .text_xs()
+                            .text_center(),
+                    )
+                    .when_some(self.available_update.as_ref(), |footer, update| {
+                        footer.child(
+                            Link::new("available-update")
+                                .href(update.url.clone())
+                                .open_with(|url, _, _, cx| cx.open_url(url))
+                                .text_xs()
+                                .text_center()
+                                .text_color(cx.theme().foreground)
+                                .underline()
+                                .cursor_pointer()
+                                .child(format!("Disponible {} · Ver en GitHub", update.version)),
+                        )
+                    }),
             )
     }
 
@@ -715,6 +738,7 @@ impl Workspace {
             !player.is_paused() && !player.empty()
         });
         let duration = meeting.duration_ms;
+        let volume = self.playback_volume.read(cx).value().start();
         let position = match self.timeline.read(cx).value() {
             SliderValue::Single(value) if self.scrubbing => {
                 (f64::from(value) * duration as f64 / 1000.).round() as u64
@@ -726,7 +750,7 @@ impl Workspace {
             || self.starting
             || self.jobs.get(&id) == Some(&Work::Saving);
         v_flex()
-            .gap_2()
+            .gap_3()
             .child(
                 Slider::new(&self.timeline)
                     .cursor_pointer()
@@ -782,6 +806,20 @@ impl Workspace {
                             })),
                     )
                     .child(div().flex_1())
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .mr_4()
+                            .child(muted("Volumen", cx))
+                            .child(
+                                Slider::new(&self.playback_volume)
+                                    .w_24()
+                                    .cursor_pointer()
+                                    .disabled(disabled)
+                                    .accessibility_label("Volumen de reproducción"),
+                            )
+                            .child(muted(format!("{volume:.0} %"), cx).w_12().text_right()),
+                    )
                     .child(
                         div()
                             .font_family(cx.theme().mono_font_family.clone())
@@ -927,10 +965,19 @@ impl Workspace {
             |_, _| false,
         );
         let open = *expanded.read(cx);
-        let segments: Vec<_> = ids
+        let mut segments: Vec<_> = ids
             .iter()
             .filter_map(|id| meeting.transcript.as_ref()?.get(id.checked_sub(1)?))
             .collect();
+        segments.sort_by_key(|segment| segment.start_ms);
+        let mut last_kept = None;
+        segments.retain(|segment| {
+            if last_kept.is_some_and(|last| segment.start_ms - last < MIN_REFERENCE_GAP_MS) {
+                return false;
+            }
+            last_kept = Some(segment.start_ms);
+            true
+        });
         let reference = |segment: &Segment| {
             self.jump(
                 meeting.id,

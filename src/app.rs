@@ -1,4 +1,5 @@
 mod theme;
+mod update;
 mod view;
 
 use std::{collections::HashMap, time::Duration};
@@ -150,6 +151,8 @@ pub(crate) struct Workspace {
     pending_save: Option<(Uuid, audio::FinishedCapture)>,
     starting: bool,
     playback: Option<(Uuid, Playback)>,
+    playback_volume: Entity<SliderState>,
+    available_update: Option<update::AvailableUpdate>,
     ticking: bool,
     timeline: Entity<SliderState>,
     scrubbing: bool,
@@ -159,7 +162,7 @@ pub(crate) struct Workspace {
     downloading: bool,
     transcript_timestamps: bool,
     transcript_viewports: Entity<HashMap<Uuid, view::TranscriptViewport>>,
-    _subscriptions: [Subscription; 4],
+    _subscriptions: [Subscription; 5],
 }
 
 impl Workspace {
@@ -185,6 +188,15 @@ impl Workspace {
             }
         });
         let timeline = cx.new(|_| SliderState::new().max(1000.).step(1.));
+        let playback_volume = cx.new(|_| SliderState::new().max(100.).default_value(100.));
+        let volume_subscription = cx.subscribe(&playback_volume, |this, _, event, cx| {
+            if let SliderEvent::Change(SliderValue::Single(percent)) = event {
+                if let Some((_, playback)) = &this.playback {
+                    playback.player().set_volume(percent / 100.);
+                }
+                cx.notify();
+            }
+        });
         let transcript_search =
             cx.new(|cx| InputState::new(window, cx).placeholder("Buscar en la transcripción"));
         let transcript_search_subscription = cx.subscribe_in(
@@ -243,6 +255,16 @@ impl Workspace {
             }
             async {}
         });
+        let update_check = cx.background_spawn(async { update::check() });
+        cx.spawn(async move |weak, cx| {
+            if let Some(update) = update_check.await {
+                let _ = weak.update(cx, |this, cx| {
+                    this.available_update = Some(update);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
         Self {
             library,
             settings,
@@ -268,6 +290,8 @@ impl Workspace {
             pending_save: None,
             starting: false,
             playback: None,
+            playback_volume,
+            available_update: None,
             ticking: false,
             timeline,
             scrubbing: false,
@@ -280,6 +304,7 @@ impl Workspace {
             _subscriptions: [
                 search_subscription,
                 timeline_subscription,
+                volume_subscription,
                 quit_subscription,
                 transcript_search_subscription,
             ],
@@ -1422,7 +1447,10 @@ impl Workspace {
                 .as_ref()
                 .is_none_or(|(active, playback)| *active != id || playback.player().empty())
             {
-                self.playback = Some((id, Playback::open(&self.library.meeting_dir(id))?));
+                let playback = Playback::open(&self.library.meeting_dir(id))?;
+                let percent = self.playback_volume.read(cx).value().start();
+                playback.player().set_volume(percent / 100.);
+                self.playback = Some((id, playback));
             }
             let (_, playback) = self
                 .playback

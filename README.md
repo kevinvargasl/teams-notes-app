@@ -2,7 +2,7 @@
 
 Reuniones graba el micrófono y el audio de Microsoft Teams en macOS. Transcribe en español en tu Mac y te permite saltar a la grabación desde el texto, un resumen o un marcador.
 
-[Descargar Reuniones 0.1.3 para Apple Silicon](https://github.com/kevinvargasl/teams-notes-app/releases/download/0.1.3/Reuniones-0.1.3-macos-arm64.zip)
+[Descargar Reuniones 0.1.4 para Apple Silicon](https://github.com/kevinvargasl/teams-notes-app/releases/download/0.1.4/Reuniones-0.1.4-macos-arm64.zip)
 
 ![Reuniones con la biblioteca, el reproductor y una transcripción con tiempos](assets/screenshots/transcripcion.png)
 
@@ -77,6 +77,7 @@ El buscador no filtra resúmenes, marcadores ni fechas. La reordenación se desa
 ### Reproducción
 
 - Reproducir, pausar, avanzar o retroceder 15 segundos y cambiar la posición desde la barra de progreso.
+- Ajustar el volumen de reproducción del 0 al 100 %.
 - Saltar al audio desde un tiempo de la transcripción, una referencia del resumen o un marcador.
 
 ### Transcripción
@@ -94,6 +95,7 @@ Al regenerar correctamente una transcripción, se retira el resumen anterior por
 
 - Resumen con decisiones, tareas y preguntas abiertas. Solo se incluyen responsables y fechas mencionados en la conversación.
 - Referencias de tiempo para escuchar el audio que respalda cada punto; las referencias adicionales se pueden desplegar.
+- Las referencias de cada punto se muestran con una separación mínima de 15 segundos.
 - Texto seleccionable y edición del texto principal.
 - Regeneración con confirmación antes de reemplazar el resumen y sus ediciones.
 
@@ -107,6 +109,8 @@ Al regenerar correctamente una transcripción, se retira el resumen anterior por
 La generación con IA requiere una transcripción con diálogo. Si no hay temas identificables, puede no crear marcadores.
 
 ## Configuración
+
+La versión instalada aparece debajo de **Configuración**. Si al abrir la app hay una versión estable más reciente, aparece un enlace a la publicación en GitHub.
 
 - **Apariencia:** temas claro y oscuro.
 - **Herramienta de IA:** Codex, GitHub Copilot o Claude Code. Cada CLI gestiona su autenticación y el acceso de la cuenta.
