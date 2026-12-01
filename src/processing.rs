@@ -452,7 +452,6 @@ fn generate_json(
                 "--no-custom-instructions",
                 "--disable-builtin-mcps",
                 "--available-tools=",
-                "--deny-tool=*",
                 "--log-level",
                 "none",
             ]);
