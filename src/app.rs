@@ -1,8 +1,12 @@
+mod call_reminder;
 mod theme;
 mod update;
 mod view;
 
-use std::{collections::HashMap, time::Duration};
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
+};
 
 use anyhow::{Context as _, Result, ensure};
 use gpui_kit::component::{
@@ -148,6 +152,8 @@ pub(crate) struct Workspace {
     transcript_match_index: usize,
     focus: FocusHandle,
     capture: Option<(Meeting, Capture)>,
+    call_reminder: call_reminder::CallReminder,
+    call_notifications: Option<call_reminder::Notifications>,
     pending_save: Option<(Uuid, audio::FinishedCapture)>,
     starting: bool,
     playback: Option<(Uuid, Playback)>,
@@ -244,6 +250,33 @@ impl Workspace {
             })
             .unwrap_or(true)
         });
+        let call_notifications =
+            call_reminder::Notifications::new(cx).map(|(notifications, responses)| {
+                cx.spawn_in(window, async move |weak, cx| {
+                    while let Ok((id, action)) = responses.recv().await {
+                        let result = weak.update_in(cx, |this, window, cx| {
+                            if this.call_reminder.visible == Some(id) {
+                                match action {
+                                    call_reminder::NotificationAction::Stop => {
+                                        this.answer_call_reminder(true, window, cx)
+                                    }
+                                    call_reminder::NotificationAction::KeepRecording => {
+                                        this.answer_call_reminder(false, window, cx)
+                                    }
+                                    call_reminder::NotificationAction::Open => {
+                                        window.activate_window()
+                                    }
+                                }
+                            }
+                        });
+                        if result.is_err() {
+                            break;
+                        }
+                    }
+                })
+                .detach();
+                notifications
+            });
         let quit_subscription = cx.on_app_quit(|this, _| {
             // GPUI waits only 200 ms for quit futures. Complete the writer and
             // metadata synchronously before returning the shutdown future.
@@ -287,6 +320,8 @@ impl Workspace {
             transcript_match_index: 0,
             focus,
             capture: None,
+            call_reminder: call_reminder::CallReminder::default(),
+            call_notifications,
             pending_save: None,
             starting: false,
             playback: None,
@@ -478,7 +513,14 @@ impl Workspace {
                     match result {
                         Ok(capture) => {
                             this.preferences = false;
+                            let id = meeting.id;
                             this.capture = Some((meeting, capture));
+                            if this.settings.detect_teams_call_end
+                                && let Some(notifications) = &this.call_notifications
+                            {
+                                notifications.request_permission();
+                            }
+                            this.monitor_teams_call(id, window, cx);
                             this.reset_timeline(window, cx);
                             this.ensure_ticker(window, cx);
                             Ok(())
@@ -554,6 +596,8 @@ impl Workspace {
         let Some((mut meeting, capture)) = self.capture.take() else {
             return Ok(None);
         };
+        self.clear_call_reminder();
+        self.call_reminder = call_reminder::CallReminder::default();
         let id = meeting.id;
         let finished = capture.finish()?;
         meeting.duration_ms = finished.duration_ms;
@@ -561,6 +605,73 @@ impl Workspace {
         self.jobs.insert(id, Work::Saving);
         self.pending_save = Some((id, finished));
         Ok(Some(id))
+    }
+
+    fn clear_call_reminder(&mut self) {
+        if let Some(id) = self.call_reminder.visible.take()
+            && let Some(notifications) = &self.call_notifications
+        {
+            notifications.dismiss(id);
+        }
+    }
+
+    fn answer_call_reminder(&mut self, stop: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.call_reminder.visible.is_none() {
+            return;
+        }
+        self.clear_call_reminder();
+        if stop {
+            self.finish(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn monitor_teams_call(&self, recording: Uuid, window: &Window, cx: &mut Context<Self>) {
+        let executor = cx.background_executor().clone();
+        cx.spawn_in(window, async move |weak, cx| {
+            loop {
+                let enabled = weak
+                    .update_in(cx, |this, _, _| {
+                        this.capture
+                            .as_ref()
+                            .filter(|(meeting, _)| meeting.id == recording)
+                            .map(|_| this.settings.detect_teams_call_end)
+                    })
+                    .ok()
+                    .flatten();
+                match enabled {
+                    None => break,
+                    Some(false) => {}
+                    Some(true) => {
+                        let input = executor.spawn(async { audio::teams_input_active() }).await;
+                        let _ = weak.update_in(cx, |this, _, cx| {
+                            if !this.settings.detect_teams_call_end
+                                || !this
+                                    .capture
+                                    .as_ref()
+                                    .is_some_and(|(meeting, _)| meeting.id == recording)
+                            {
+                                return;
+                            }
+                            if input == Some(true) && this.call_reminder.visible.is_some() {
+                                this.clear_call_reminder();
+                                cx.notify();
+                            }
+                            if this.call_reminder.observe(input, Instant::now()) {
+                                let id = Uuid::new_v4();
+                                this.call_reminder.visible = Some(id);
+                                if let Some(notifications) = &this.call_notifications {
+                                    notifications.show(id);
+                                }
+                                cx.notify();
+                            }
+                        });
+                    }
+                }
+                executor.timer(Duration::from_secs(1)).await;
+            }
+        })
+        .detach();
     }
 
     fn complete_save(&mut self) -> Option<(Uuid, Result<()>)> {
@@ -1164,6 +1275,26 @@ impl Workspace {
         settings.noise_reduction = enabled;
         match self.library.save_settings(&settings) {
             Ok(()) => self.settings = settings,
+            Err(error) => self.report(error),
+        }
+        cx.notify();
+    }
+
+    fn set_detect_teams_call_end(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        let mut settings = self.settings.clone();
+        settings.detect_teams_call_end = enabled;
+        match self.library.save_settings(&settings) {
+            Ok(()) => {
+                self.settings = settings;
+                if !enabled {
+                    self.clear_call_reminder();
+                    self.call_reminder = call_reminder::CallReminder::default();
+                } else if self.capture.is_some()
+                    && let Some(notifications) = &self.call_notifications
+                {
+                    notifications.request_permission();
+                }
+            }
             Err(error) => self.report(error),
         }
         cx.notify();

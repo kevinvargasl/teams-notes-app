@@ -2,7 +2,7 @@
 
 Reuniones graba el micrófono y el audio de Microsoft Teams en macOS. Transcribe en español en tu Mac y te permite saltar a la grabación desde el texto, un resumen o un marcador.
 
-[Descargar Reuniones 0.1.4 para Apple Silicon](https://github.com/kevinvargasl/teams-notes-app/releases/download/0.1.4/Reuniones-0.1.4-macos-arm64.zip)
+[Descargar Reuniones 0.1.5 para Apple Silicon](https://github.com/kevinvargasl/teams-notes-app/releases/download/0.1.5/Reuniones-0.1.5-macos-arm64.zip)
 
 ![Reuniones con la biblioteca, el reproductor y una transcripción con tiempos](assets/screenshots/transcripcion.png)
 
@@ -24,6 +24,12 @@ Al iniciar la primera grabación, permite el acceso al micrófono y al audio del
 - **Grabación de pantalla y del audio del sistema:** permite capturar el audio de Teams. Si macOS ofrece permisos separados, basta con autorizar el audio del sistema; la app no graba la pantalla.
 
 Si macOS pide cerrar y volver a abrir la app para aplicar un permiso, hazlo antes de grabar. [Permisos de micrófono](https://support.apple.com/es-lamr/102071) y [audio del sistema](https://support.apple.com/es-es/guide/mac-help/mchld6aa7d23/mac).
+
+### Permiso de notificaciones
+
+**Concede este permiso para recibir el aviso de fin de llamada como notificación de macOS.** Al iniciar una grabación con **Avisar si termina la llamada** activado, macOS solicita el permiso. En el aviso del sistema, elige **Opciones → Permitir** si la opción aparece en un menú.
+
+Si ya respondiste o el aviso no aparece, ve a **Configuración del Sistema → Notificaciones → Reuniones** y activa **Permitir notificaciones**. Para oír el aviso, activa también el sonido de las notificaciones. [Ajustes de notificaciones de macOS](https://support.apple.com/es-lamr/guide/mac-help/mchl205da693/mac).
 
 ## Primer uso
 
@@ -120,6 +126,7 @@ La versión instalada aparece debajo de **Configuración**. Si al abrir la app h
 - **Modo de transcripción:** Greedy prioriza la velocidad; Beam Search explora más alternativas y puede tardar más.
 - **Detección de voz (VAD):** desactivada por defecto. Silero detecta los tramos con voz para omitir silencios y conservar los tiempos originales. Puede aumentar el tiempo de transcripción.
 - **Reducir ruido del micrófono:** filtro local de nnnoiseless basado en RNNoise, activado por defecto. El modelo viene incluido y la opción se aplica al micrófono en las próximas grabaciones.
+- **Avisar si termina la llamada:** activado por defecto. Durante una grabación, si Teams deja de usar el micrófono durante cinco segundos, Reuniones pregunta si quieres detenerla o seguir grabando. El aviso aparece dentro de la app y, con permiso, también como notificación de macOS.
 
 Las preferencias se conservan entre sesiones. Los cambios de instrucciones, modo de transcripción y VAD se aplican a las próximas generaciones, sin modificar los resultados guardados. Restablecer instrucciones cambia el borrador del editor; debes guardar para aplicarlo.
 

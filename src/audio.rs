@@ -13,7 +13,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use coreaudio::{
     AppTapAggregateDevice, AudioObject, DEVICE_IS_ALIVE, DEVICE_NOMINAL_SAMPLE_RATE, Device,
-    IOProc, PROCESS_BUNDLE_ID, ProcessTap, Scope, System, TapMute,
+    IOProc, PROCESS_BUNDLE_ID, PROCESS_IS_RUNNING_INPUT, ProcessTap, Scope, System, TapMute,
 };
 use hound::{SampleFormat, WavReader, WavSpec, WavWriter};
 use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Player};
@@ -83,6 +83,30 @@ pub(crate) struct FinishedCapture {
     pub(crate) writer: JoinHandle<Result<()>>,
 }
 
+fn is_teams_bundle(id: &str) -> bool {
+    id == "com.microsoft.teams2"
+        || id.starts_with("com.microsoft.teams2.")
+        || id == "com.microsoft.teams"
+        || id.starts_with("com.microsoft.teams.")
+}
+
+pub(crate) fn teams_input_active() -> Option<bool> {
+    let mut inactive = Some(false);
+    for process in AudioObject::<System>::default().processes().ok()? {
+        if process
+            .get_property(PROCESS_BUNDLE_ID)
+            .is_ok_and(|id| is_teams_bundle(&id))
+        {
+            match process.get_property(PROCESS_IS_RUNNING_INPUT) {
+                Ok(true) => return Some(true),
+                Ok(false) => {}
+                Err(_) => inactive = None,
+            }
+        }
+    }
+    inactive
+}
+
 impl Capture {
     pub(crate) fn start(directory: PathBuf, noise_reduction: bool) -> Result<Self> {
         let system = AudioObject::<System>::default();
@@ -92,12 +116,7 @@ impl Capture {
             .filter(|process| {
                 process
                     .get_property(PROCESS_BUNDLE_ID)
-                    .is_ok_and(|id: String| {
-                        id == "com.microsoft.teams2"
-                            || id.starts_with("com.microsoft.teams2.")
-                            || id == "com.microsoft.teams"
-                            || id.starts_with("com.microsoft.teams.")
-                    })
+                    .is_ok_and(|id| is_teams_bundle(&id))
             })
             .collect();
         ensure!(

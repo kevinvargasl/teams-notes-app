@@ -4108,9 +4108,10 @@ dependencies = [
 
 [[package]]
 name = "notes-app"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "anyhow",
+ "async-channel",
  "block2 0.6.2",
  "coreaudio",
  "gpui-kit",
@@ -4120,6 +4121,7 @@ dependencies = [
  "objc2-app-kit 0.3.2",
  "objc2-av-foundation",
  "objc2-foundation 0.3.2",
+ "objc2-user-notifications",
  "rodio",
  "rtrb",
  "semver",

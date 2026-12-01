@@ -24,6 +24,7 @@ use gpui_kit::{
 };
 use uuid::Uuid;
 
+use super::call_reminder;
 use super::{
     AddMarker, Edit, FindTranscript, MoveMeetingDown, MoveMeetingUp, NextTranscriptMatch,
     PlaybackCommand, PreviousTranscriptMatch, PromptKind, Tab, Work, Workspace,
@@ -97,6 +98,32 @@ impl Render for Workspace {
                 this.move_transcript_match(true, cx)
             }))
             .child(self.toolbar(cx))
+            .when(self.call_reminder.visible.is_some(), |view| {
+                view.child(
+                    h_flex()
+                        .flex_wrap()
+                        .gap_3()
+                        .px_4()
+                        .py_2()
+                        .bg(cx.theme().muted)
+                        .child(div().flex_1().child(call_reminder::TITLE))
+                        .child(
+                            compact_button("keep-recording")
+                                .ghost()
+                                .label(call_reminder::KEEP_LABEL)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.answer_call_reminder(false, window, cx);
+                                })),
+                        )
+                        .child(
+                            compact_button("stop-recording-reminder")
+                                .label(call_reminder::STOP_LABEL)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.answer_call_reminder(true, window, cx);
+                                })),
+                        ),
+                )
+            })
             .when_some(self.notice.clone(), |view, notice| {
                 view.child(
                     h_flex()
@@ -572,6 +599,11 @@ impl Workspace {
                     Switch::new("microphone-noise-reduction")
                         .checked(self.settings.noise_reduction).cursor_pointer()
                         .on_change(cx.listener(|this, enabled, _, cx| this.set_noise_reduction(*enabled, cx))), cx))
+                .child(settings_toggle("Avisar si termina la llamada",
+                    "Pregunta si quieres detener la grabación cuando Teams deja de usar el micrófono.",
+                    Switch::new("detect-teams-call-end")
+                        .checked(self.settings.detect_teams_call_end).cursor_pointer()
+                        .on_change(cx.listener(|this, enabled, _, cx| this.set_detect_teams_call_end(*enabled, cx))), cx))
                 .child(h_flex().gap_4()
                     .child(div().flex_1().child("Añadir marcador durante la grabación"))
                     .when_some(Kbd::binding_for_action(&AddMarker, Some("Reuniones"), window), |row, shortcut| row.child(shortcut)))
