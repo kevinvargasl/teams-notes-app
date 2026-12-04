@@ -88,7 +88,7 @@ fn main() -> Result<()> {
             cx.set_menus([
                 Menu::new("Reuniones").items([MenuItem::action("Salir de Reuniones", Quit)])
             ]);
-            let bounds = Bounds::centered(None, size(px(1000.), px(720.)), cx);
+            let bounds = Bounds::centered(None, size(px(1160.), px(720.)), cx);
             let options = WindowOptions {
                 titlebar: Some(TitlebarOptions {
                     title: Some("Reuniones".into()),

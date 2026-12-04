@@ -16,7 +16,11 @@ use coreaudio::{
     IOProc, PROCESS_BUNDLE_ID, PROCESS_IS_RUNNING_INPUT, ProcessTap, Scope, System, TapMute,
 };
 use hound::{SampleFormat, WavReader, WavSpec, WavWriter};
-use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Player};
+use objc2::{
+    AnyThread, DefinedClass, define_class, msg_send, rc::Retained, runtime::ProtocolObject,
+};
+use objc2_avf_audio::{AVAudioPlayer, AVAudioPlayerDelegate};
+use objc2_foundation::{NSObject, NSObjectProtocol, NSURL};
 use rtrb::{Consumer, RingBuffer};
 
 pub(crate) const RATE: u32 = 16_000;
@@ -191,6 +195,10 @@ impl Capture {
 
     pub(crate) fn elapsed_ms(&self) -> u64 {
         self.clock.elapsed() / 1_000_000
+    }
+
+    pub(crate) fn writer_stopped(&self) -> bool {
+        self.writer.as_ref().is_some_and(JoinHandle::is_finished)
     }
 
     pub(crate) fn is_paused(&self) -> bool {
@@ -545,10 +553,11 @@ fn write_tracks(
     mix_tracks(&directory)
 }
 
-fn mix_tracks(directory: &Path) -> Result<()> {
+pub(crate) fn mix_tracks(directory: &Path) -> Result<()> {
     let mut mic = WavReader::open(directory.join(MIC_FILE))?;
     let mut teams = WavReader::open(directory.join(TEAMS_FILE))?;
-    let mut combined = wav(&directory.join(PLAYBACK_FILE))?;
+    let temp = tempfile::NamedTempFile::new_in(directory)?;
+    let mut combined = wav(temp.path())?;
     let count = mic.duration().max(teams.duration());
     let mut mic = mic.samples::<i16>();
     let mut teams = teams.samples::<i16>();
@@ -559,45 +568,97 @@ fn mix_tracks(directory: &Path) -> Result<()> {
         combined.write_sample(mixed as i16)?;
     }
     combined.finalize()?;
+    temp.persist(directory.join(PLAYBACK_FILE))?;
     Ok(())
 }
 
+define_class!(
+    // SAFETY: NSObject has no subclassing requirements and the state is atomic.
+    #[unsafe(super(NSObject))]
+    #[ivars = AtomicBool]
+    struct PlaybackDelegate;
+
+    unsafe impl NSObjectProtocol for PlaybackDelegate {}
+
+    unsafe impl AVAudioPlayerDelegate for PlaybackDelegate {
+        #[unsafe(method(audioPlayerDidFinishPlaying:successfully:))]
+        fn did_finish(&self, _: &AVAudioPlayer, _: bool) {
+            self.ivars().store(true, Relaxed);
+        }
+    }
+);
+
 pub(crate) struct Playback {
-    player: Player,
-    _output: MixerDeviceSink,
+    player: Retained<AVAudioPlayer>,
+    delegate: Retained<PlaybackDelegate>,
 }
 
 impl Playback {
     pub(crate) fn open(directory: &Path) -> Result<Self> {
-        let file = File::open(directory.join(PLAYBACK_FILE))
-            .context("El audio todavía no está disponible")?;
-        let source = Decoder::try_from(file)?;
-        let output = DeviceSinkBuilder::open_default_sink()
-            .context("No se pudo abrir la salida de audio")?;
-        let player = Player::connect_new(output.mixer());
-        player.pause();
-        player.append(source);
-        Ok(Self {
-            player,
-            _output: output,
-        })
-    }
-
-    pub(crate) fn player(&self) -> &Player {
-        &self.player
-    }
-
-    pub(crate) fn position_ms(&self, duration_ms: u64) -> u64 {
-        if self.player.empty() {
-            duration_ms
-        } else {
-            (self.player.get_pos().as_millis() as u64).min(duration_ms)
+        let url = NSURL::from_file_path(directory.join(PLAYBACK_FILE))
+            .context("La ruta del audio no es válida")?;
+        let delegate = PlaybackDelegate::alloc().set_ivars(AtomicBool::new(false));
+        // SAFETY: The URL is a local file and the delegate is retained by Playback.
+        unsafe {
+            let delegate: Retained<PlaybackDelegate> = msg_send![super(delegate), init];
+            let player =
+                AVAudioPlayer::initWithContentsOfURL_error(AVAudioPlayer::alloc(), &url)
+                    .map_err(|error| anyhow::anyhow!("No se pudo abrir la grabación: {error}"))?;
+            player.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+            player.setEnableRate(true);
+            ensure!(
+                player.prepareToPlay(),
+                "No se pudo preparar la salida de audio"
+            );
+            Ok(Self { player, delegate })
         }
     }
 
-    pub(crate) fn seek(&self, ms: u64) -> Result<()> {
-        self.player.try_seek(Duration::from_millis(ms))?;
+    pub(crate) fn set_volume(&self, volume: f32) {
+        // SAFETY: Playback is used on the UI thread and volume is in 0..=1.
+        unsafe { self.player.setVolume(volume) };
+    }
+
+    pub(crate) fn set_rate(&self, rate: f32) {
+        // SAFETY: Rate adjustment was enabled before preparing the player.
+        unsafe { self.player.setRate(rate) };
+    }
+
+    pub(crate) fn is_playing(&self) -> bool {
+        // SAFETY: The initialized player is retained by Playback.
+        unsafe { self.player.isPlaying() }
+    }
+
+    pub(crate) fn play(&self) -> Result<()> {
+        if self.delegate.ivars().load(Relaxed) {
+            self.seek(0);
+        }
+        // SAFETY: The player was prepared on the UI thread.
+        ensure!(
+            unsafe { self.player.play() },
+            "No se pudo reproducir la grabación"
+        );
         Ok(())
+    }
+
+    pub(crate) fn pause(&self) {
+        // SAFETY: The initialized player is retained by Playback.
+        unsafe { self.player.pause() };
+    }
+
+    pub(crate) fn position_ms(&self, duration_ms: u64) -> u64 {
+        if self.delegate.ivars().load(Relaxed) {
+            return duration_ms;
+        }
+        // SAFETY: The initialized player is retained by Playback.
+        let seconds = unsafe { self.player.currentTime() };
+        ((seconds * 1_000.) as u64).min(duration_ms)
+    }
+
+    pub(crate) fn seek(&self, ms: u64) {
+        // SAFETY: Seek takes seconds in the original audio timeline.
+        unsafe { self.player.setCurrentTime(ms as f64 / 1_000.) };
+        self.delegate.ivars().store(false, Relaxed);
     }
 }
 
@@ -621,10 +682,83 @@ pub(crate) fn request_microphone() -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::{
-        AudioBlock, BLOCK_SAMPLES, MIC_FILE, RATE, TEAMS_FILE, TrackWriter, drain, wav,
-        write_tracks,
+        AudioBlock, BLOCK_SAMPLES, MIC_FILE, PLAYBACK_FILE, RATE, TEAMS_FILE, TrackWriter, drain,
+        mix_tracks, wav, write_tracks,
     };
     use std::sync::{Arc, atomic::AtomicU32};
+
+    #[test]
+    fn rebuilds_playback_audio_from_the_original_tracks() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        for (filename, sample) in [(MIC_FILE, 1_000_i16), (TEAMS_FILE, 2_000_i16)] {
+            let mut track = wav(&root.join(filename)).unwrap();
+            track.write_sample(sample).unwrap();
+            track.finalize().unwrap();
+        }
+        let mix = root.join(PLAYBACK_FILE);
+        std::fs::write(&mix, b"incomplete").unwrap();
+
+        mix_tracks(root).unwrap();
+
+        for (path, expected) in [
+            (mix, 3_000),
+            (root.join(MIC_FILE), 1_000),
+            (root.join(TEAMS_FILE), 2_000),
+        ] {
+            let samples = hound::WavReader::open(path).unwrap().into_samples::<i16>();
+            assert_eq!(
+                samples.collect::<hound::Result<Vec<_>>>().unwrap(),
+                [expected]
+            );
+        }
+    }
+
+    #[test]
+    fn audio_writer_reports_a_write_error_while_capture_is_active() {
+        use std::{fs::File, io::BufWriter, sync::atomic::Ordering, time::Duration};
+
+        let directory = tempfile::tempdir().unwrap();
+        let mic_path = directory.path().join(MIC_FILE);
+        let mic = wav(&mic_path).unwrap();
+        let spec = mic.spec();
+        mic.finalize().unwrap();
+        // Buffer the header successfully, then fail on the first audio block.
+        let read_only = BufWriter::with_capacity(128, File::open(mic_path).unwrap());
+        let mic = TrackWriter::new(hound::WavWriter::new(read_only, spec).unwrap(), false);
+        let teams = TrackWriter::new(wav(&directory.path().join(TEAMS_FILE)).unwrap(), false);
+        let (mut sender, mic_input) = rtrb::RingBuffer::new(1);
+        let (_, teams_input) = rtrb::RingBuffer::new(1);
+        sender
+            .push(AudioBlock {
+                offset: 0,
+                len: BLOCK_SAMPLES,
+                samples: [1; BLOCK_SAMPLES],
+                muted: false,
+            })
+            .ok()
+            .unwrap();
+
+        let end = Arc::new(AtomicU32::new(u32::MAX));
+        let writer_end = end.clone();
+        let path = directory.path().to_owned();
+        let (done, result) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            done.send(write_tracks(
+                path,
+                mic,
+                teams,
+                mic_input,
+                teams_input,
+                writer_end,
+            ))
+            .unwrap();
+        });
+        let while_recording = result.recv_timeout(Duration::from_secs(2));
+        end.store(BLOCK_SAMPLES as u32, Ordering::Relaxed);
+        writer.join().unwrap();
+        assert!(while_recording.unwrap().is_err());
+    }
 
     #[test]
     fn noise_filter_preserves_sample_counts_including_partial_final_frames() {

@@ -139,6 +139,10 @@ pub(crate) struct Meeting {
     pub(crate) recording_warning: Option<String>,
     pub(crate) transcript: Option<Vec<Segment>>,
     pub(crate) summary: Option<Summary>,
+    #[serde(default)]
+    pub(crate) summary_stale: bool,
+    #[serde(default)]
+    pub(crate) markers_stale: bool,
 }
 
 impl Meeting {
@@ -155,6 +159,8 @@ impl Meeting {
             recording_warning: None,
             transcript: None,
             summary: None,
+            summary_stale: false,
+            markers_stale: false,
         }
     }
 
@@ -162,6 +168,40 @@ impl Meeting {
         self.markers.retain(|marker| !marker.generated);
         self.markers.extend(markers);
         self.markers.sort_by_key(|marker| marker.ms);
+        self.markers_stale = false;
+    }
+
+    pub(crate) fn delete_transcript_block(&mut self, ids: std::ops::RangeInclusive<usize>) {
+        if let Some(segments) = &mut self.transcript {
+            segments.retain(|segment| !ids.contains(&segment.id));
+            self.mark_transcript_outputs_stale();
+        }
+    }
+
+    pub(crate) fn edit_transcript_block(
+        &mut self,
+        ids: std::ops::RangeInclusive<usize>,
+        text: String,
+    ) {
+        let Some(segments) = &mut self.transcript else {
+            return;
+        };
+        let mut block = segments
+            .iter_mut()
+            .filter(|segment| ids.contains(&segment.id));
+        let Some(first) = block.next() else { return };
+        first.text = text;
+        first.edited_block_end = Some(*ids.end());
+        // Keep the original segment IDs and audio positions for existing references.
+        for segment in block {
+            segment.text.clear();
+        }
+        self.mark_transcript_outputs_stale();
+    }
+
+    fn mark_transcript_outputs_stale(&mut self) {
+        self.summary_stale = self.summary.is_some();
+        self.markers_stale = self.markers.iter().any(|marker| marker.generated);
     }
 }
 
@@ -187,6 +227,8 @@ pub(crate) struct Segment {
     pub(crate) end_ms: u64,
     pub(crate) source: AudioSource,
     pub(crate) text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) edited_block_end: Option<usize>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -219,6 +261,12 @@ pub(crate) struct ActionItem {
 
 pub(crate) struct Library {
     root: PathBuf,
+}
+
+#[derive(Default)]
+pub(crate) struct LoadedMeetings {
+    pub(crate) meetings: Vec<Meeting>,
+    pub(crate) errors: Vec<String>,
 }
 
 impl Library {
@@ -262,16 +310,32 @@ impl Library {
         self.model_path().is_file() && (!use_vad || self.vad_model_path().is_file())
     }
 
-    pub(crate) fn meetings(&self) -> Result<Vec<Meeting>> {
-        let mut meetings = Vec::new();
-        for entry in fs::read_dir(self.meetings_dir())? {
-            let path = entry?.path().join("meeting.json");
-            if path.is_file() {
-                meetings.push(read_json::<Meeting>(&path)?);
+    pub(crate) fn meetings(&self) -> Result<LoadedMeetings> {
+        let directory = self.meetings_dir();
+        let mut loaded = LoadedMeetings::default();
+        for entry in fs::read_dir(&directory)? {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    loaded.errors.push(format!(
+                        "No se pudo leer una entrada en {}: {error}",
+                        directory.display()
+                    ));
+                    continue;
+                }
+            };
+            let folder = entry.path();
+            if folder.is_dir() {
+                match read_json(&folder.join("meeting.json")) {
+                    Ok(meeting) => loaded.meetings.push(meeting),
+                    Err(error) => loaded.errors.push(format!("{error:#}")),
+                }
             }
         }
-        meetings.sort_by_key(|meeting| std::cmp::Reverse(meeting.created));
-        Ok(meetings)
+        loaded
+            .meetings
+            .sort_by_key(|meeting| std::cmp::Reverse(meeting.created));
+        Ok(loaded)
     }
 
     pub(crate) fn save_meeting(&self, meeting: &Meeting) -> Result<()> {
@@ -287,8 +351,9 @@ impl Library {
 }
 
 fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
-    serde_json::from_reader(BufReader::new(File::open(path)?))
-        .with_context(|| format!("No se pudo leer {}", path.display()))
+    let context = || format!("No se pudo leer {}", path.display());
+    let file = File::open(path).with_context(context)?;
+    serde_json::from_reader(BufReader::new(file)).with_context(context)
 }
 
 fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
@@ -308,7 +373,61 @@ fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::Settings;
+    use super::{AudioSource, Library, Marker, Meeting, Segment, Settings};
+
+    #[test]
+    fn deleted_block_stays_out_of_the_saved_transcript_without_shifting_times() {
+        let mut meeting = Meeting::new("Grabación de prueba".into());
+        meeting.transcript = Some(
+            (1..=4)
+                .map(|id| Segment {
+                    id,
+                    start_ms: id as u64 * 1_000,
+                    end_ms: id as u64 * 1_000 + 500,
+                    source: AudioSource::Teams,
+                    text: format!("Segmento {id}"),
+                    edited_block_end: None,
+                })
+                .collect(),
+        );
+        meeting.markers.push(Marker {
+            id: uuid::Uuid::new_v4(),
+            ms: 2_000,
+            label: "Tema".into(),
+            generated: true,
+        });
+
+        meeting.delete_transcript_block(2..=3);
+        let saved = serde_json::to_vec(&meeting).unwrap();
+        let restored: Meeting = serde_json::from_slice(&saved).unwrap();
+        let segments = restored.transcript.unwrap();
+        let positions: Vec<_> = segments.iter().map(|s| (s.id, s.start_ms)).collect();
+        assert_eq!(positions, [(1, 1_000), (4, 4_000)]);
+        assert!(restored.markers_stale);
+        assert_eq!(restored.markers[0].ms, 2_000);
+    }
+
+    #[test]
+    fn damaged_meeting_metadata_does_not_hide_other_meetings() {
+        let temp = tempfile::tempdir().unwrap();
+        let library = Library {
+            root: temp.path().into(),
+        };
+        let valid = Meeting::new("Reunión válida".into());
+        library.save_meeting(&valid).unwrap();
+        let damaged = library
+            .meeting_dir(uuid::Uuid::new_v4())
+            .join("meeting.json");
+        std::fs::create_dir_all(damaged.parent().unwrap()).unwrap();
+        std::fs::write(&damaged, b"{").unwrap();
+
+        let loaded = library.meetings().unwrap();
+        assert_eq!(loaded.meetings.len(), 1);
+        assert_eq!(loaded.meetings[0].id, valid.id);
+        assert_eq!(loaded.errors.len(), 1);
+        assert!(loaded.errors[0].contains(damaged.to_str().unwrap()));
+        assert_eq!(std::fs::read(damaged).unwrap(), b"{");
+    }
 
     #[test]
     fn noise_reduction_defaults_on_and_preserves_saved_choice() {

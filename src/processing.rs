@@ -1,5 +1,6 @@
 use std::{
     io::{Read, Seek, Write},
+    os::unix::fs::PermissionsExt,
     path::Path,
     process::{Command, Stdio},
     thread,
@@ -10,7 +11,7 @@ use anyhow::{Context, Result, bail, ensure};
 use hound::WavReader;
 use serde::Deserialize;
 use serde_json::json;
-use tempfile::{NamedTempFile, tempdir};
+use tempfile::NamedTempFile;
 use uuid::Uuid;
 use whisper_rs::{
     FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperVadContext,
@@ -190,6 +191,7 @@ pub(crate) fn transcribe(
                                 .min(region_end),
                             source,
                             text,
+                            edited_block_end: None,
                         });
                     }
                 }
@@ -278,7 +280,12 @@ pub(crate) fn summarize(
          El campo summary y los campos text deben contener solo texto para el usuario, sin citas, IDs o rangos de segmentos ni timestamps de referencia; la aplicación ya muestra las referencias como botones de tiempo. \
          Solo incluye responsables y fechas explícitos; usa null en los demás casos. \
          Devuelve únicamente un objeto JSON que cumpla este esquema.\n{schema}\n\nTRANSCRIPCIÓN (JSON)\n{}",
-        serde_json::to_string(segments)?
+        serde_json::to_string(
+            &segments
+                .iter()
+                .filter(|segment| !segment.text.is_empty())
+                .collect::<Vec<_>>()
+        )?
     );
 
     let response = generate_json(provider, preferences, &schema, &prompt)?;
@@ -292,7 +299,10 @@ pub(crate) fn summarize(
         .chain(content.questions.iter().map(|item| &item.segment_ids));
     for ids in refs {
         ensure!(
-            !ids.is_empty() && ids.iter().all(|id| (1..=segments.len()).contains(id)),
+            !ids.is_empty()
+                && ids.iter().all(|id| segments
+                    .binary_search_by_key(id, |segment| segment.id)
+                    .is_ok_and(|index| !segments[index].text.is_empty())),
             "La herramienta de IA devolvió referencias que no coinciden con la transcripción"
         );
     }
@@ -336,6 +346,7 @@ fn marker_transcript(segments: &[Segment]) -> serde_json::Value {
     json!(
         segments
             .iter()
+            .filter(|segment| !segment.text.is_empty())
             .map(|segment| json!({
                 "start": segment.start_ms as f64 / 1000.0,
                 "end": segment.end_ms as f64 / 1000.0,
@@ -365,6 +376,7 @@ fn parse_markers(response: &str, segments: &[Segment]) -> Result<Vec<Marker>> {
         );
         let segment = segments
             .iter()
+            .filter(|segment| !segment.text.is_empty())
             .find(|segment| (segment.start_ms as f64 / 1000.0 - marker.time).abs() < 0.000_001)
             .context(
                 "La herramienta de IA devolvió un tiempo que no coincide con la transcripción",
@@ -395,7 +407,9 @@ fn generate_json(
     let executable = provider
         .executable()
         .with_context(|| format!("Instala la CLI de {}", provider.name()))?;
-    let directory = tempdir()?;
+    let directory = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()?;
     let schema_path = directory.path().join("response.schema.json");
     let result_path = directory.path().join("response.json");
     std::fs::write(&schema_path, serde_json::to_vec(&schema)?)?;
@@ -447,7 +461,22 @@ fn generate_json(
             command.arg("-");
         }
         Provider::Copilot => {
+            // Keep the CLI's account selection, but isolate its session files and index.
+            let profile = directory.path().join("copilot");
+            std::fs::create_dir(&profile)?;
+            let user_profile = std::env::var_os("COPILOT_HOME")
+                .map(std::path::PathBuf::from)
+                .or_else(|| std::env::home_dir().map(|home| home.join(".copilot")));
+            if let Some(config) = user_profile.map(|home| home.join("config.json"))
+                && config.try_exists()?
+            {
+                std::os::unix::fs::symlink(config.canonicalize()?, profile.join("config.json"))?;
+            }
+            let work = directory.path().join("work");
+            std::fs::create_dir(&work)?;
+            command.current_dir(work).env("COPILOT_HOME", profile);
             command.args([
+                "--sync-session=off",
                 "--silent",
                 "--no-custom-instructions",
                 "--disable-builtin-mcps",
@@ -659,6 +688,7 @@ mod tests {
                 end_ms: 8500,
                 source: AudioSource::Mic,
                 text: "Hablemos del presupuesto.".into(),
+                edited_block_end: None,
             },
             Segment {
                 id: 2,
@@ -666,6 +696,7 @@ mod tests {
                 end_ms: 20000,
                 source: AudioSource::Teams,
                 text: "Pasemos al calendario.".into(),
+                edited_block_end: None,
             },
         ]
     }

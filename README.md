@@ -2,7 +2,7 @@
 
 Reuniones graba el micrófono y el audio de Microsoft Teams en macOS. Transcribe en español en tu Mac y te permite saltar a la grabación desde el texto, un resumen o un marcador.
 
-[Descargar Reuniones 0.1.5 para Apple Silicon](https://github.com/kevinvargasl/teams-notes-app/releases/download/0.1.5/Reuniones-0.1.5-macos-arm64.zip)
+[Descargar Reuniones 0.1.6 para Apple Silicon](https://github.com/kevinvargasl/teams-notes-app/releases/download/0.1.6/Reuniones-0.1.6-macos-arm64.zip)
 
 ![Reuniones con la biblioteca, el reproductor y una transcripción con tiempos](assets/screenshots/transcripcion.png)
 
@@ -83,19 +83,20 @@ El buscador no filtra resúmenes, marcadores ni fechas. La reordenación se desa
 ### Reproducción
 
 - Reproducir, pausar, avanzar o retroceder 15 segundos y cambiar la posición desde la barra de progreso.
-- Ajustar el volumen de reproducción del 0 al 100 %.
+- Ajustar el volumen del 0 al 100 % y la velocidad entre 1× y 2×, conservando el tono de las voces.
+- Recrear la mezcla de reproducción cuando falla su apertura y se conservan las dos pistas originales.
 - Saltar al audio desde un tiempo de la transcripción, una referencia del resumen o un marcador.
 
 ### Transcripción
 
 - Procesamiento local en español con Whisper large-v3-turbo (`q5_0`) y aceleración mediante la GPU del Mac.
-- Texto seleccionable con tiempos por párrafo que puedes ocultar.
+- Texto seleccionable con tiempos por bloque. Usa el lápiz para corregir el texto y la papelera para eliminar un bloque. **Mostrar tiempos y acciones** controla la visibilidad de los tiempos y ambos botones.
 - Búsqueda con `⌘F`, resaltado de coincidencias y navegación con `Enter` y `Mayús+Enter`.
 - Regeneración desde los audios guardados, con confirmación. La transcripción anterior se conserva si el proceso falla.
 
 Las pistas de micrófono y Teams se transcriben por separado y se combinan en orden cronológico. No se identifica a cada participante. La transcripción puede contener errores; consulta el audio para verificarla.
 
-Al regenerar correctamente una transcripción, se retira el resumen anterior porque sus referencias pueden cambiar. Se conservan los marcadores manuales y se ejecutan las automatizaciones activadas.
+Al regenerar correctamente una transcripción, se reemplazan las correcciones, pueden reaparecer bloques eliminados y se retira el resumen anterior. Se conservan los marcadores manuales, se señalan los marcadores de IA que correspondan al texto anterior y se ejecutan las automatizaciones activadas.
 
 ### Resúmenes
 
@@ -164,6 +165,8 @@ En **Configuración → Grabación y archivos → Abrir en Finder** puedes abrir
 La grabación y la transcripción se procesan en tu Mac. Una vez descargados los modelos, no necesitan conexión a Internet. Las descargas se verifican mediante SHA-256.
 
 Para generar resúmenes o marcadores, la app envía al proveedor de IA la transcripción con sus referencias o tiempos. No envía el audio ni extrae los tokens de las CLI.
+
+Al usar GitHub Copilot, Reuniones desactiva la sincronización de esa sesión con GitHub y guarda su historial en una carpeta temporal privada que elimina al terminar la generación. Las sesiones creadas con Reuniones 0.1.5 o versiones anteriores pueden conservar la transcripción en el historial de Copilot incluso después de eliminar la reunión. Puedes gestionarlas desde el [historial de Copilot CLI](https://docs.github.com/en/copilot/how-tos/copilot-cli/use-copilot-cli/chronicle).
 
 ## Desarrollo
 

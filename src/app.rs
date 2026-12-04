@@ -4,7 +4,8 @@ mod update;
 mod view;
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
+    ops::RangeInclusive,
     time::{Duration, Instant},
 };
 
@@ -26,7 +27,7 @@ use uuid::Uuid;
 use crate::{
     agent_options::{self, AgentOptions, DEFAULT},
     audio::{self, Capture, Playback},
-    library::{Library, Marker, Meeting, Provider, Settings, TranscriptionMode},
+    library::{Library, LoadedMeetings, Marker, Meeting, Provider, Settings, TranscriptionMode},
     processing,
 };
 
@@ -68,9 +69,12 @@ enum PlaybackCommand {
     Seek(u64),
 }
 
+const PLAYBACK_SPEEDS: [(f32, &str); 4] = [(1., "1×"), (1.25, "1,25×"), (1.5, "1,5×"), (2., "2×")];
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Work {
     Saving,
+    RebuildingAudio,
     Transcribing,
     Summarizing,
     GeneratingMarkers,
@@ -80,6 +84,7 @@ impl Work {
     fn label(self) -> &'static str {
         match self {
             Self::Saving => "Guardando audio…",
+            Self::RebuildingAudio => "Recreando audio…",
             Self::Transcribing => "Transcribiendo con Whisper…",
             Self::Summarizing => "Generando resumen…",
             Self::GeneratingMarkers => "Generando marcadores…",
@@ -146,6 +151,7 @@ pub(crate) struct Workspace {
     options_loading: bool,
     options_revision: u64,
     search: Entity<InputState>,
+    sidebar_indices: Vec<usize>,
     transcript_search: Entity<InputState>,
     transcript_search_open: bool,
     transcript_matches: Vec<view::TranscriptMatch>,
@@ -157,7 +163,9 @@ pub(crate) struct Workspace {
     pending_save: Option<(Uuid, audio::FinishedCapture)>,
     starting: bool,
     playback: Option<(Uuid, Playback)>,
+    playback_open_failures: HashSet<Uuid>,
     playback_volume: Entity<SliderState>,
+    playback_speed: usize,
     available_update: Option<update::AvailableUpdate>,
     ticking: bool,
     timeline: Entity<SliderState>,
@@ -166,7 +174,7 @@ pub(crate) struct Workspace {
     errors: HashMap<Uuid, String>,
     notice: Option<String>,
     downloading: bool,
-    transcript_timestamps: bool,
+    transcript_block_controls: bool,
     transcript_viewports: Entity<HashMap<Uuid, view::TranscriptViewport>>,
     _subscriptions: [Subscription; 5],
 }
@@ -175,11 +183,15 @@ impl Workspace {
     pub(crate) fn new(
         library: Library,
         settings: Settings,
-        mut meetings: Vec<Meeting>,
+        loaded: LoadedMeetings,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         theme::apply(settings.dark, window, cx);
+        let LoadedMeetings {
+            mut meetings,
+            errors,
+        } = loaded;
         let ranks: HashMap<_, _> = settings
             .meeting_order
             .iter()
@@ -188,8 +200,9 @@ impl Workspace {
             .collect();
         meetings.sort_by_key(|meeting| ranks.get(&meeting.id).copied().unwrap_or(0));
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Buscar reuniones"));
-        let search_subscription = cx.subscribe_in(&search, window, |_, _, event, _, cx| {
+        let search_subscription = cx.subscribe_in(&search, window, |this, _, event, _, cx| {
             if matches!(event, InputEvent::Change) {
+                this.refresh_meeting_search(cx);
                 cx.notify();
             }
         });
@@ -198,7 +211,7 @@ impl Workspace {
         let volume_subscription = cx.subscribe(&playback_volume, |this, _, event, cx| {
             if let SliderEvent::Change(SliderValue::Single(percent)) = event {
                 if let Some((_, playback)) = &this.playback {
-                    playback.player().set_volume(percent / 100.);
+                    playback.set_volume(percent / 100.);
                 }
                 cx.notify();
             }
@@ -301,6 +314,7 @@ impl Workspace {
         Self {
             library,
             settings,
+            sidebar_indices: (0..meetings.len()).collect(),
             meetings,
             selected: None,
             tab: Tab::Transcript,
@@ -325,16 +339,18 @@ impl Workspace {
             pending_save: None,
             starting: false,
             playback: None,
+            playback_open_failures: HashSet::new(),
             playback_volume,
+            playback_speed: 0,
             available_update: None,
             ticking: false,
             timeline,
             scrubbing: false,
             jobs: HashMap::new(),
             errors: HashMap::new(),
-            notice: None,
+            notice: (!errors.is_empty()).then(|| errors.join("\n")),
             downloading: false,
-            transcript_timestamps: true,
+            transcript_block_controls: true,
             transcript_viewports: cx.new(|_| HashMap::new()),
             _subscriptions: [
                 search_subscription,
@@ -425,6 +441,23 @@ impl Workspace {
         self.meetings
             .iter()
             .find(|meeting| Some(meeting.id) == self.selected)
+    }
+
+    fn refresh_meeting_search(&mut self, cx: &App) {
+        let query = self.search.read(cx).value().trim().to_lowercase();
+        self.sidebar_indices.clear();
+        for (index, meeting) in self.meetings.iter().enumerate() {
+            if query.is_empty()
+                || meeting.title.to_lowercase().contains(&query)
+                || meeting
+                    .transcript
+                    .iter()
+                    .flatten()
+                    .any(|segment| segment.text.to_lowercase().contains(&query))
+            {
+                self.sidebar_indices.push(index);
+            }
+        }
     }
 
     fn reorder_meeting(&mut self, dragged: Uuid, target: Uuid, cx: &mut Context<Self>) {
@@ -583,6 +616,7 @@ impl Workspace {
     fn finish(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.stop_capture() {
             Ok(Some(id)) => {
+                self.refresh_meeting_search(cx);
                 self.select(Some(id), window, cx);
                 self.ensure_ticker(window, cx);
             }
@@ -676,15 +710,20 @@ impl Workspace {
 
     fn complete_save(&mut self) -> Option<(Uuid, Result<()>)> {
         let (id, finished) = self.pending_save.take()?;
-        let result = (|| {
-            finished
-                .writer
-                .join()
-                .map_err(|_| anyhow::anyhow!("No se pudo guardar el audio"))??;
-            self.update_meeting(id, |meeting| meeting.recording_warning = finished.warning)
-        })();
+        let audio_result = finished
+            .writer
+            .join()
+            .map_err(|_| anyhow::anyhow!("El proceso de escritura de audio se interrumpió"))
+            .and_then(|result| result)
+            .context("La grabación quedó incompleta al guardar el audio");
+        let warning = match &audio_result {
+            Ok(()) => finished.warning,
+            Err(error) => Some(format!("{error:#}")),
+        };
+        let metadata_result =
+            self.update_meeting(id, |meeting| meeting.recording_warning = warning);
         self.jobs.remove(&id);
-        Some((id, result))
+        Some((id, audio_result.and(metadata_result)))
     }
 
     fn download(&mut self, cx: &mut Context<Self>) {
@@ -732,13 +771,18 @@ impl Workspace {
             return;
         };
         let mut description = String::from(
-            "Whisper volverá a procesar los audios guardados en tu Mac. La transcripción actual se reemplazará solo cuando termine correctamente. Los marcadores manuales se conservan.",
+            "Whisper volverá a procesar el audio guardado. Si termina correctamente, se perderán las correcciones de la transcripción y podrán reaparecer los bloques eliminados. Los marcadores manuales se conservan.",
         );
         if meeting.summary.is_some() {
             description.push_str(" El resumen actual, incluidas tus ediciones, se retirará porque sus referencias pueden cambiar.");
         }
-        if self.settings.automatic && self.settings.provider.is_some() {
-            description.push_str(" Se generará un nuevo resumen automáticamente.");
+        if (self.settings.automatic || self.settings.automatic_markers)
+            && let Some(provider) = self.settings.provider
+        {
+            description.push_str(&format!(
+                " La generación automática enviará la nueva transcripción a {}.",
+                provider.name()
+            ));
         }
         let weak = cx.weak_entity();
         window.open_alert_dialog(cx, move |dialog, _, _| {
@@ -788,12 +832,16 @@ impl Workspace {
                     this.update_meeting(id, |meeting| {
                         if meeting.transcript.is_some() {
                             meeting.summary = None;
+                            meeting.summary_stale = false;
+                            meeting.markers_stale =
+                                meeting.markers.iter().any(|marker| marker.generated);
                         }
                         meeting.transcript = Some(segments);
                     })
                 });
                 match result {
                     Ok(()) => {
+                        this.refresh_meeting_search(cx);
                         this.transcript_viewports.update(cx, |viewports, _| {
                             viewports.remove(&id);
                         });
@@ -896,6 +944,7 @@ impl Workspace {
                 let result = result.and_then(|summary| {
                     this.update_meeting(id, |meeting| {
                         meeting.summary = Some(summary);
+                        meeting.summary_stale = false;
                     })
                 });
                 if generate_markers_afterwards
@@ -1367,6 +1416,9 @@ impl Workspace {
                             }
                         });
                         let success = result.is_ok();
+                        if success && matches!(target, Edit::Meeting(_)) {
+                            this.refresh_meeting_search(cx);
+                        }
                         if let Err(error) = result {
                             this.report(error);
                         }
@@ -1475,6 +1527,108 @@ impl Workspace {
         });
     }
 
+    fn edit_transcript_block(
+        &self,
+        id: Uuid,
+        ids: RangeInclusive<usize>,
+        initial: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .rows(6)
+                .default_value(&initial)
+        });
+        let weak = cx.weak_entity();
+        window.open_alert_dialog(cx, move |dialog, _, _| {
+            let weak = weak.clone();
+            let ids = ids.clone();
+            let input = input.clone();
+            let initial = initial.clone();
+            dialog
+                .confirm()
+                .title("Editar bloque de la transcripción")
+                .child(Textarea::new(&input))
+                .ok_text("Guardar")
+                .footer(view::confirmation_footer("Guardar", ButtonVariant::Primary))
+                .cancel_text("Cancelar")
+                .on_ok(move |_, _, cx| {
+                    let text = input.read(cx).value().trim().to_owned();
+                    if text.is_empty() {
+                        return false;
+                    }
+                    if text == initial {
+                        return true;
+                    }
+                    weak.update(cx, |this, cx| {
+                        this.update_transcript_block(id, cx, |meeting| {
+                            meeting.edit_transcript_block(ids.clone(), text);
+                        })
+                    })
+                    .unwrap_or(false)
+                })
+        });
+    }
+
+    fn delete_transcript_block(
+        &self,
+        id: Uuid,
+        ids: RangeInclusive<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let weak = cx.weak_entity();
+        window.open_alert_dialog(cx, move |dialog, _, _| {
+            let weak = weak.clone();
+            let ids = ids.clone();
+            dialog
+                .confirm()
+                .title("¿Eliminar este bloque de la transcripción?")
+                .description("Se quitará el texto del bloque. El audio se conservará.")
+                .ok_text("Eliminar bloque")
+                .ok_variant(ButtonVariant::Danger)
+                .footer(view::confirmation_footer(
+                    "Eliminar bloque",
+                    ButtonVariant::Danger,
+                ))
+                .cancel_text("Cancelar")
+                .on_ok(move |_, _, cx| {
+                    weak.update(cx, |this, cx| {
+                        this.update_transcript_block(id, cx, |meeting| {
+                            meeting.delete_transcript_block(ids.clone());
+                        })
+                    })
+                    .unwrap_or(false)
+                })
+        });
+    }
+
+    fn update_transcript_block(
+        &mut self,
+        id: Uuid,
+        cx: &mut Context<Self>,
+        update: impl FnOnce(&mut Meeting),
+    ) -> bool {
+        if self.jobs.contains_key(&id) {
+            return false;
+        }
+        if let Err(error) = self.update_meeting(id, update) {
+            self.report(error);
+            cx.notify();
+            return false;
+        }
+        self.refresh_meeting_search(cx);
+        if let Some(viewport) = self.transcript_viewports.read(cx).get(&id) {
+            viewport.remeasure();
+        }
+        if self.selected == Some(id) && self.transcript_search_open {
+            self.refresh_transcript_search(cx);
+        }
+        cx.notify();
+        true
+    }
+
     fn delete_marker(
         &self,
         id: Uuid,
@@ -1540,7 +1694,9 @@ impl Workspace {
                         this.reset_timeline(window, cx);
                         this.close_transcript_search(window, cx);
                         this.meetings.retain(|meeting| meeting.id != id);
+                        this.refresh_meeting_search(cx);
                         this.errors.remove(&id);
+                        this.playback_open_failures.remove(&id);
                         this.transcript_viewports.update(cx, |viewports, _| {
                             viewports.remove(&id);
                         });
@@ -1554,6 +1710,34 @@ impl Workspace {
         });
     }
 
+    fn rebuild_playback_audio(&mut self, id: Uuid, cx: &mut Context<Self>) {
+        if self.jobs.contains_key(&id) || !self.playback_open_failures.contains(&id) {
+            return;
+        }
+        let directory = self.library.meeting_dir(id);
+        self.jobs.insert(id, Work::RebuildingAudio);
+        self.notice = None;
+        let task = cx.background_spawn(async move {
+            audio::mix_tracks(&directory).context("No se pudo recrear el audio de reproducción")
+        });
+        cx.spawn(async move |weak, cx| {
+            let result = task.await;
+            let _ = weak.update(cx, |this, cx| {
+                this.jobs.remove(&id);
+                match result {
+                    Ok(()) => {
+                        this.playback_open_failures.remove(&id);
+                        this.notice = Some("Ya puedes reproducir el audio de la reunión.".into());
+                    }
+                    Err(error) => this.report(error),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     fn play(
         &mut self,
         id: Uuid,
@@ -1561,7 +1745,13 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.capture.is_some() || self.starting || self.jobs.get(&id) == Some(&Work::Saving) {
+        if self.capture.is_some()
+            || self.starting
+            || matches!(
+                self.jobs.get(&id),
+                Some(Work::Saving | Work::RebuildingAudio)
+            )
+        {
             return;
         }
         let duration = self
@@ -1576,26 +1766,38 @@ impl Workspace {
             if self
                 .playback
                 .as_ref()
-                .is_none_or(|(active, playback)| *active != id || playback.player().empty())
+                .is_none_or(|(active, _)| *active != id)
             {
-                let playback = Playback::open(&self.library.meeting_dir(id))?;
+                let directory = self.library.meeting_dir(id);
+                let playback = match Playback::open(&directory) {
+                    Ok(playback) => playback,
+                    Err(error) => {
+                        if directory.join(audio::MIC_FILE).is_file()
+                            && directory.join(audio::TEAMS_FILE).is_file()
+                        {
+                            self.playback_open_failures.insert(id);
+                        }
+                        return Err(error);
+                    }
+                };
+                self.playback_open_failures.remove(&id);
                 let percent = self.playback_volume.read(cx).value().start();
-                playback.player().set_volume(percent / 100.);
+                playback.set_volume(percent / 100.);
+                playback.set_rate(PLAYBACK_SPEEDS[self.playback_speed].0);
                 self.playback = Some((id, playback));
             }
             let (_, playback) = self
                 .playback
                 .as_ref()
                 .context("No se pudo abrir la grabación")?;
-            let player = playback.player();
             match command {
-                PlaybackCommand::Toggle if !player.is_paused() => player.pause(),
-                PlaybackCommand::Toggle => player.play(),
+                PlaybackCommand::Toggle if playback.is_playing() => playback.pause(),
+                PlaybackCommand::Toggle => playback.play()?,
                 PlaybackCommand::Jump(position) | PlaybackCommand::Seek(position) => {
                     let position = position.min(duration.saturating_sub(1));
-                    playback.seek(position)?;
+                    playback.seek(position);
                     if matches!(command, PlaybackCommand::Jump(_)) {
-                        player.play();
+                        playback.play()?;
                     }
                 }
             }
@@ -1652,6 +1854,13 @@ impl Workspace {
                 let active = weak
                     .update_in(cx, |this, window, cx| {
                         if this
+                            .capture
+                            .as_ref()
+                            .is_some_and(|(_, capture)| capture.writer_stopped())
+                        {
+                            this.finish(window, cx);
+                        }
+                        if this
                             .pending_save
                             .as_ref()
                             .is_some_and(|(_, save)| save.writer.is_finished())
@@ -1678,9 +1887,10 @@ impl Workspace {
                         this.sync_timeline(window, cx);
                         let active = this.capture.is_some()
                             || this.pending_save.is_some()
-                            || this.playback.as_ref().is_some_and(|(_, playback)| {
-                                !playback.player().is_paused() && !playback.player().empty()
-                            });
+                            || this
+                                .playback
+                                .as_ref()
+                                .is_some_and(|(_, playback)| playback.is_playing());
                         this.ticking = active;
                         cx.notify();
                         active

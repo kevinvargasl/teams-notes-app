@@ -10,6 +10,7 @@ use gpui_kit::component::{
     h_flex,
     input::Input,
     kbd::Kbd,
+    menu::{DropdownMenu, PopupMenuItem},
     scroll::{ScrollableElement, Scrollbar},
     select::Select,
     slider::{Slider, SliderValue},
@@ -27,7 +28,7 @@ use uuid::Uuid;
 use super::call_reminder;
 use super::{
     AddMarker, Edit, FindTranscript, MoveMeetingDown, MoveMeetingUp, NextTranscriptMatch,
-    PlaybackCommand, PreviousTranscriptMatch, PromptKind, Tab, Work, Workspace,
+    PLAYBACK_SPEEDS, PlaybackCommand, PreviousTranscriptMatch, PromptKind, Tab, Work, Workspace,
 };
 use crate::library::{Meeting, Provider, Segment, TranscriptionMode};
 
@@ -37,11 +38,15 @@ const MIN_REFERENCE_GAP_MS: u64 = 15_000;
 
 pub(super) struct TranscriptViewport {
     list: ListState,
-    timestamps: bool,
+    show_controls: bool,
     rem_size: Pixels,
 }
 
 impl TranscriptViewport {
+    pub(super) fn remeasure(&self) {
+        self.list.remeasure();
+    }
+
     pub(super) fn reveal(&self, paragraph: usize) {
         self.list.scroll_to(ListOffset {
             item_ix: paragraph,
@@ -281,21 +286,13 @@ impl Workspace {
     }
 
     fn sidebar(&self, cx: &Context<Self>) -> impl IntoElement {
-        let query = self.search.read(cx).value().trim().to_lowercase();
+        let can_reorder = self.search.read(cx).value().trim().is_empty();
         let mut rows =
-            self.meetings
+            self.sidebar_indices
                 .iter()
-                .filter(|meeting| {
-                    query.is_empty()
-                        || meeting.title.to_lowercase().contains(&query)
-                        || meeting.transcript.as_ref().is_some_and(|segments| {
-                            segments
-                                .iter()
-                                .any(|segment| segment.text.to_lowercase().contains(&query))
-                        })
-                })
                 .enumerate()
-                .map(|(index, meeting)| {
+                .map(|(index, &meeting_index)| {
+                    let meeting = &self.meetings[meeting_index];
                     let id = meeting.id;
                     let selected = !self.preferences && self.selected == Some(id);
                     let button =
@@ -335,7 +332,7 @@ impl Workspace {
                                     ),
                             )
                             .tooltip(meeting.title.clone())
-                            .when(query.is_empty(), |button| {
+                            .when(can_reorder, |button| {
                                 button.drag_over::<MeetingDrag>(|style, _, _, cx| {
                                     style.bg(cx.theme().muted)
                                 })
@@ -359,7 +356,7 @@ impl Workspace {
                             row.border_t_1().border_color(cx.theme().border)
                         })
                         .child(button)
-                        .when(query.is_empty(), |row| {
+                        .when(can_reorder, |row| {
                             row.on_drag(
                                 MeetingDrag {
                                     id,
@@ -717,17 +714,22 @@ impl Workspace {
                     .when_some(self.errors.get(&id).cloned(), |content, error| {
                         content.child(div().text_sm().text_color(cx.theme().danger).child(error))
                     })
-                    .when(work != Some(Work::Saving), |content| {
-                        content.when_some(meeting.recording_warning.clone(), |content, warning| {
-                            content.child(muted(warning, cx))
-                        })
-                    })
+                    .when(
+                        work != Some(Work::Saving)
+                            && self.errors.get(&id) != meeting.recording_warning.as_ref(),
+                        |content| {
+                            content
+                                .when_some(meeting.recording_warning.clone(), |content, warning| {
+                                    content.child(muted(warning, cx))
+                                })
+                        },
+                    )
                     .child(self.player(meeting, cx)),
             )
             .child(
                 v_flex()
                     .w_full()
-                    .max_w(rems(56.))
+                    .max_w(rems(60.))
                     .mx_auto()
                     .flex_1()
                     .min_h_0()
@@ -765,10 +767,10 @@ impl Workspace {
     fn player(&self, meeting: &Meeting, cx: &Context<Self>) -> impl IntoElement {
         let id = meeting.id;
         let playback = self.playback.as_ref().filter(|(active, _)| *active == id);
-        let playing = playback.is_some_and(|(_, playback)| {
-            let player = playback.player();
-            !player.is_paused() && !player.empty()
-        });
+        let playing = playback.is_some_and(|(_, playback)| playback.is_playing());
+        let speed = self.playback_speed;
+        let speed_label = PLAYBACK_SPEEDS[speed].1;
+        let workspace = cx.weak_entity();
         let duration = meeting.duration_ms;
         let volume = self.playback_volume.read(cx).value().start();
         let position = match self.timeline.read(cx).value() {
@@ -780,7 +782,10 @@ impl Workspace {
         let disabled = duration == 0
             || self.capture.is_some()
             || self.starting
-            || self.jobs.get(&id) == Some(&Work::Saving);
+            || matches!(
+                self.jobs.get(&id),
+                Some(Work::Saving | Work::RebuildingAudio)
+            );
         v_flex()
             .gap_3()
             .child(
@@ -807,6 +812,17 @@ impl Workspace {
                             },
                         )),
                     )
+                    .when(self.playback_open_failures.contains(&id), |row| {
+                        row.child(
+                            compact_button("rebuild-playback-audio")
+                                .outline()
+                                .label("Recrear audio")
+                                .disabled(self.jobs.contains_key(&id))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.rebuild_playback_audio(id, cx);
+                                })),
+                        )
+                    })
                     .child(
                         compact_button("back-15")
                             .ghost()
@@ -836,6 +852,38 @@ impl Workspace {
                                     cx,
                                 )
                             })),
+                    )
+                    .child(
+                        compact_button("playback-speed")
+                            .outline()
+                            .label(speed_label)
+                            .tooltip("Velocidad de reproducción")
+                            .accessibility_label(format!(
+                                "Velocidad de reproducción, {speed_label}"
+                            ))
+                            .disabled(disabled)
+                            .dropdown_menu(move |menu, _, _| {
+                                PLAYBACK_SPEEDS.iter().enumerate().fold(
+                                    menu,
+                                    |menu, (index, &(rate, label))| {
+                                        let workspace = workspace.clone();
+                                        menu.item(
+                                            PopupMenuItem::new(label)
+                                                .checked(index == speed)
+                                                .on_click(move |_, _, cx| {
+                                                    let _ = workspace.update(cx, |this, cx| {
+                                                        this.playback_speed = index;
+                                                        if let Some((_, playback)) = &this.playback
+                                                        {
+                                                            playback.set_rate(rate);
+                                                        }
+                                                        cx.notify();
+                                                    });
+                                                }),
+                                        )
+                                    },
+                                )
+                            }),
                     )
                     .child(div().flex_1())
                     .child(
@@ -905,6 +953,12 @@ impl Workspace {
                             )),
                         ),
                 )
+                .when(meeting.summary_stale, |view| {
+                    view.child(muted(
+                        "La transcripción cambió después de generar este resumen.",
+                        cx,
+                    ))
+                })
                 .child(selectable_text(
                     SharedString::from(format!("summary-text-{id}")),
                     summary.content.summary.clone(),
@@ -950,7 +1004,7 @@ impl Workspace {
                 content = content.child(summary_section("Tareas", rows, cx));
             }
         } else if empty_transcript {
-            content = content.child(muted("Whisper no detectó diálogo en esta grabación.", cx));
+            content = content.child(muted("La transcripción está vacía.", cx));
         } else if meeting.transcript.is_none() {
             content = content.child(muted(
                 "El resumen estará disponible cuando termine la transcripción.",
@@ -997,9 +1051,15 @@ impl Workspace {
             |_, _| false,
         );
         let open = *expanded.read(cx);
+        let transcript = meeting.transcript.as_deref().unwrap_or_default();
         let mut segments: Vec<_> = ids
             .iter()
-            .filter_map(|id| meeting.transcript.as_ref()?.get(id.checked_sub(1)?))
+            .filter_map(|id| {
+                let index = transcript
+                    .binary_search_by_key(id, |segment| segment.id)
+                    .ok()?;
+                transcript.get(index)
+            })
             .collect();
         segments.sort_by_key(|segment| segment.start_ms);
         let mut last_kept = None;
@@ -1097,13 +1157,13 @@ impl Workspace {
                 })
                 .collect();
             let count = ranges.len();
-            let timestamps = self.transcript_timestamps;
+            let show_controls = self.transcript_block_controls;
             let rem_size = window.rem_size();
             let list_state = self.transcript_viewports.update(cx, |viewports, _| {
                 let viewport = viewports.entry(id).or_insert_with(|| {
                     let viewport = TranscriptViewport {
                         list: ListState::new(count, ListAlignment::Top, rem_size * 12.),
-                        timestamps,
+                        show_controls,
                         rem_size,
                     };
                     if self.transcript_search_open
@@ -1116,10 +1176,10 @@ impl Workspace {
                 });
                 if viewport.list.item_count() != count {
                     viewport.list.reset(count);
-                } else if viewport.timestamps != timestamps || viewport.rem_size != rem_size {
+                } else if viewport.show_controls != show_controls || viewport.rem_size != rem_size {
                     viewport.list.remeasure();
                 }
-                viewport.timestamps = timestamps;
+                viewport.show_controls = show_controls;
                 viewport.rem_size = rem_size;
                 viewport.list.clone()
             });
@@ -1140,12 +1200,12 @@ impl Workspace {
                                 .gap_3()
                                 .flex_shrink_0()
                                 .child(
-                                    Checkbox::new("transcript-timestamps")
-                                        .label("Mostrar tiempos")
-                                        .checked(timestamps)
+                                    Checkbox::new("transcript-block-controls")
+                                        .label("Mostrar tiempos y acciones")
+                                        .checked(show_controls)
                                         .cursor_pointer()
                                         .on_click(cx.listener(|this, checked, _, cx| {
-                                            this.transcript_timestamps = *checked;
+                                            this.transcript_block_controls = *checked;
                                             cx.notify();
                                         })),
                                 )
@@ -1227,7 +1287,7 @@ impl Workspace {
                         .child(muted(TRANSCRIPT_NOTICE, cx).text_xs().flex_1().min_w_0())
                         .child(self.regenerate_transcript_button(id, cx)),
                 )
-                .child(muted("Whisper no detectó diálogo en esta grabación.", cx));
+                .child(muted("La transcripción está vacía.", cx));
         } else if !self.jobs.contains_key(&meeting.id) {
             if self
                 .library
@@ -1335,7 +1395,10 @@ impl Workspace {
         cx: &Context<Self>,
     ) -> Div {
         let first = &paragraph[0];
+        let first_id = first.id;
+        let last_id = paragraph.last().map_or(first_id, |segment| segment.id);
         let text = paragraph_text(paragraph);
+        let initial = text.clone();
         let highlights = self
             .transcript_matches
             .iter()
@@ -1365,7 +1428,7 @@ impl Workspace {
             .w_full()
             .gap_1()
             .pb_6()
-            .when(self.transcript_timestamps, |content| {
+            .when(self.transcript_block_controls, |content| {
                 content.child(
                     self.jump(id, format!("paragraph-{}", first.id), first.start_ms, cx)
                         .ghost()
@@ -1382,16 +1445,74 @@ impl Workspace {
                 )
             })
             .child(
-                div()
-                    .cursor_text()
+                h_flex()
+                    .items_start()
+                    .gap_2()
                     .child(
-                        SelectableText::new(
-                            SharedString::from(format!("transcript-text-{id}-{}", first.id)),
-                            text,
-                        )
-                        .highlights(highlights),
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .cursor_text()
+                            .child(
+                                SelectableText::new(
+                                    SharedString::from(format!("transcript-text-{id}-{first_id}")),
+                                    text,
+                                )
+                                .highlights(highlights),
+                            )
+                            .line_height(rems(1.5)),
                     )
-                    .line_height(rems(1.5)),
+                    .when(self.transcript_block_controls, |row| {
+                        row.child(
+                            v_flex()
+                                .flex_shrink_0()
+                                .child(
+                                    icon_button(
+                                        SharedString::from(format!(
+                                            "edit-transcript-block-{id}-{first_id}"
+                                        )),
+                                        "icons/pencil.svg",
+                                        "Editar bloque…",
+                                    )
+                                    .ghost()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .disabled(self.jobs.contains_key(&id))
+                                    .on_click(cx.listener(
+                                        move |this, _, window, cx| {
+                                            this.edit_transcript_block(
+                                                id,
+                                                first_id..=last_id,
+                                                initial.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    icon_button(
+                                        SharedString::from(format!(
+                                            "delete-transcript-block-{id}-{first_id}"
+                                        )),
+                                        "icons/trash.svg",
+                                        "Eliminar bloque…",
+                                    )
+                                    .ghost()
+                                    .text_color(cx.theme().button_danger)
+                                    .disabled(self.jobs.contains_key(&id))
+                                    .on_click(cx.listener(
+                                        move |this, _, window, cx| {
+                                            this.delete_transcript_block(
+                                                id,
+                                                first_id..=last_id,
+                                                window,
+                                                cx,
+                                            );
+                                        },
+                                    )),
+                                ),
+                        )
+                    }),
             )
     }
 
@@ -1447,6 +1568,15 @@ impl Workspace {
                             move |this, _, window, cx| this.request_markers(id, window, cx),
                         )),
                     ),
+            )
+            .when(
+                meeting.markers_stale && meeting.markers.iter().any(|marker| marker.generated),
+                |view| {
+                    view.child(muted(
+                        "La transcripción cambió después de generar los marcadores con IA.",
+                        cx,
+                    ))
+                },
             )
             .when(
                 !meeting
@@ -1534,6 +1664,7 @@ fn paragraph_text(segments: &[Segment]) -> String {
     segments
         .iter()
         .map(|segment| segment.text.trim())
+        .filter(|text| !text.is_empty())
         .collect::<Vec<_>>()
         .join(" ")
 }
@@ -1572,6 +1703,14 @@ fn transcript_paragraphs(segments: &[Segment]) -> impl Iterator<Item = &[Segment
     let mut remaining = segments;
     std::iter::from_fn(move || {
         let first = remaining.first()?;
+        if let Some(last_id) = first.edited_block_end {
+            let count = remaining
+                .partition_point(|segment| segment.id <= last_id)
+                .max(1);
+            let (paragraph, rest) = remaining.split_at(count);
+            remaining = rest;
+            return Some(paragraph);
+        }
         let mut count = 0;
         let mut length = 0;
         let mut end_ms = first.end_ms;
@@ -1579,7 +1718,8 @@ fn transcript_paragraphs(segments: &[Segment]) -> impl Iterator<Item = &[Segment
         for segment in remaining {
             // Keep nearby fragments together, breaking at pauses or readable sentence boundaries.
             if count > 0
-                && (segment.start_ms > end_ms.saturating_add(2_000)
+                && (segment.edited_block_end.is_some()
+                    || segment.start_ms > end_ms.saturating_add(2_000)
                     || segment.start_ms.saturating_sub(first.start_ms) >= 30_000
                     || length >= 600
                     || (length >= 240 && sentence_ended))
@@ -1745,8 +1885,8 @@ fn settings_toggle(
 
 #[cfg(test)]
 mod tests {
-    use super::transcript_matches;
-    use crate::library::{AudioSource, Segment};
+    use super::{paragraph_text, transcript_matches, transcript_paragraphs};
+    use crate::library::{AudioSource, Meeting, Segment};
 
     fn segment(text: &str, start_ms: u64) -> Segment {
         Segment {
@@ -1755,7 +1895,28 @@ mod tests {
             end_ms: start_ms + 1_000,
             source: AudioSource::Teams,
             text: text.into(),
+            edited_block_end: None,
         }
+    }
+
+    #[test]
+    fn editing_a_block_keeps_its_boundaries_and_removes_old_search_matches() {
+        let mut meeting = Meeting::new("Reunión".into());
+        let mut second = segment("Ortografía anterior", 1_000);
+        second.id = 2;
+        let mut third = segment("Otro bloque", 4_001);
+        third.id = 3;
+        meeting.transcript = Some(vec![segment("Primera frase", 0), second, third]);
+
+        meeting.edit_transcript_block(1..=2, "Texto corregido".into());
+        let segments = meeting.transcript.unwrap();
+        let paragraphs: Vec<_> = transcript_paragraphs(&segments).collect();
+        assert_eq!(paragraph_text(paragraphs[0]), "Texto corregido");
+        assert_eq!(paragraphs[0][1].id, 2);
+        assert_eq!(paragraphs[0][1].start_ms, 1_000);
+        assert_eq!(paragraphs[1][0].start_ms, 4_001);
+        assert!(transcript_matches(&segments, "anterior").is_empty());
+        assert_eq!(transcript_matches(&segments, "corregido").len(), 1);
     }
 
     #[test]
