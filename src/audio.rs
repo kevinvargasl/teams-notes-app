@@ -48,9 +48,36 @@ fn now() -> u64 {
 
 #[derive(Default)]
 struct Signal {
+    peak: AtomicU32,
     last_buffer: AtomicU64,
     last_voice: AtomicU64,
     dropped: AtomicBool,
+}
+
+impl Signal {
+    fn record_peak(&self, peak: f32, time: u64) {
+        if peak > 0.003 {
+            self.last_voice.store(time, Relaxed);
+        }
+        self.peak
+            .fetch_max((peak * f32::from(i16::MAX)) as u32, Relaxed);
+    }
+
+    fn sample_level(&self, history: &mut [f32; 6]) {
+        let peak = self.peak.swap(0, Relaxed) as f32 / f32::from(i16::MAX);
+        history.rotate_left(1);
+        history[5] = peak;
+    }
+
+    fn missing_input(&self, time: u64) -> bool {
+        time.saturating_sub(self.last_buffer.load(Relaxed)) > 2 * SECOND
+    }
+
+    fn interrupted(&self) -> bool {
+        self.last_voice.load(Relaxed) == 0
+            || self.dropped.load(Relaxed)
+            || self.missing_input(now())
+    }
 }
 
 #[derive(Default)]
@@ -74,6 +101,7 @@ pub(crate) struct Capture {
     _aggregate: AppTapAggregateDevice,
     _tap: ProcessTap,
     clock: Arc<Clock>,
+    levels: [[f32; 6]; 2],
     mic_signal: Arc<Signal>,
     mic_muted: Arc<AtomicBool>,
     teams_signal: Arc<Signal>,
@@ -185,6 +213,7 @@ impl Capture {
             _aggregate: aggregate,
             _tap: tap,
             clock,
+            levels: Default::default(),
             mic_signal,
             mic_muted,
             teams_signal,
@@ -209,11 +238,16 @@ impl Capture {
         self.mic_muted.load(Relaxed)
     }
 
-    pub(crate) fn toggle_mic_mute(&self) {
+    pub(crate) fn toggle_mic_mute(&mut self) {
+        self.levels[0].fill(0.);
+        self.mic_signal.peak.store(0, Relaxed);
         self.mic_muted.fetch_xor(true, Relaxed);
     }
 
-    pub(crate) fn toggle_pause(&self) {
+    pub(crate) fn toggle_pause(&mut self) {
+        self.levels = Default::default();
+        self.mic_signal.peak.store(0, Relaxed);
+        self.teams_signal.peak.store(0, Relaxed);
         let time = now();
         let paused_at = self.clock.paused_at.load(Relaxed);
         if paused_at == 0 {
@@ -226,28 +260,34 @@ impl Capture {
         }
     }
 
-    pub(crate) fn signals(&self) -> [&'static str; 2] {
+    pub(crate) fn sample_levels(&mut self) {
+        if !self.is_paused() {
+            self.mic_signal.sample_level(&mut self.levels[0]);
+            self.teams_signal.sample_level(&mut self.levels[1]);
+        }
+    }
+
+    pub(crate) fn levels(&self) -> [[f32; 6]; 2] {
+        self.levels
+    }
+
+    pub(crate) fn input_warnings(&self) -> [Option<&'static str>; 2] {
         let time = now();
-        let mut signals = [&self.mic_signal, &self.teams_signal].map(|signal| {
+        let mut warnings = [&self.mic_signal, &self.teams_signal].map(|signal| {
             if self.is_paused() {
-                "En pausa"
+                None
             } else if signal.dropped.load(Relaxed) {
-                "Audio interrumpido"
-            } else if time.saturating_sub(signal.last_buffer.load(Relaxed)) > 2 * SECOND {
-                "Sin entrada"
-            } else if time.saturating_sub(signal.last_voice.load(Relaxed)) < SECOND {
-                "Con señal"
+                Some("Audio interrumpido")
+            } else if signal.missing_input(time) {
+                Some("Sin entrada")
             } else {
-                "Sin señal"
+                None
             }
         });
-        if self.is_mic_muted() {
-            signals[0] = "Silenciado";
-        }
         if matches!(self.mic_device.get_property(DEVICE_IS_ALIVE), Ok(false)) {
-            signals[0] = "Desconectado";
+            warnings[0] = Some("Desconectado");
         }
-        signals
+        warnings
     }
 
     pub(crate) fn finish(mut self) -> Result<FinishedCapture> {
@@ -256,10 +296,7 @@ impl Capture {
         let disconnected = [&self.mic_signal, &self.teams_signal]
             .into_iter()
             .zip(["micrófono", "Teams"])
-            .filter_map(|(signal, source)| {
-                (signal.last_voice.load(Relaxed) == 0 || signal.dropped.load(Relaxed))
-                    .then_some(source)
-            })
+            .filter_map(|(signal, source)| signal.interrupted().then_some(source))
             .collect::<Vec<_>>();
         let warning = (!disconnected.is_empty()).then(|| {
             format!(
@@ -349,6 +386,7 @@ fn input(
         let count = (frames as f64 * scale).round() as usize;
         let is_muted = muted.as_ref().is_some_and(|muted| muted.load(Relaxed));
         next = start + count as u64;
+        let mut peak = 0.0_f32;
         for begin in (0..count).step_by(BLOCK_SAMPLES) {
             let len = (count - begin).min(BLOCK_SAMPLES);
             let mut block = AudioBlock {
@@ -357,23 +395,21 @@ fn input(
                 samples: [0; BLOCK_SAMPLES],
                 muted: is_muted,
             };
-            for (index, sample) in block.samples[..len].iter_mut().enumerate() {
-                let frame =
-                    (((begin + index) as f64 / scale) as usize).min(frames.saturating_sub(1));
-                let mut sum = 0.0;
-                let mut channels = 0;
-                for buffer in buffers.iter() {
-                    let width = buffer.get_channels() as usize;
-                    if let Some(values) = buffer.data.get(frame * width..(frame + 1) * width) {
-                        sum += values.iter().sum::<f32>();
-                        channels += width;
+            if !is_muted {
+                for (index, sample) in block.samples[..len].iter_mut().enumerate() {
+                    let frame =
+                        (((begin + index) as f64 / scale) as usize).min(frames.saturating_sub(1));
+                    let mut sum = 0.0;
+                    let mut channels = 0;
+                    for buffer in buffers.iter() {
+                        let width = buffer.get_channels() as usize;
+                        if let Some(values) = buffer.data.get(frame * width..(frame + 1) * width) {
+                            sum += values.iter().sum::<f32>();
+                            channels += width;
+                        }
                     }
-                }
-                let pcm = sum / channels.max(1) as f32;
-                if pcm.abs() > 0.003 {
-                    signal.last_voice.store(time, Relaxed);
-                }
-                if !is_muted {
+                    let pcm = sum / channels.max(1) as f32;
+                    peak = peak.max(pcm.abs());
                     *sample = (pcm.clamp(-1.0, 1.0) * f32::from(i16::MAX)) as i16;
                 }
             }
@@ -381,6 +417,7 @@ fn input(
                 signal.dropped.store(true, Relaxed);
             }
         }
+        signal.record_peak(peak.min(1.), time);
     })?;
     Ok((proc, consumer))
 }
@@ -551,6 +588,17 @@ fn write_tracks(
     mic.finalize()?;
     teams.finalize()?;
     mix_tracks(&directory)
+}
+
+pub(crate) fn playback_duration_ms(directory: &Path) -> Option<u64> {
+    let duration = |file: &str| {
+        let audio = WavReader::open(directory.join(file)).ok()?;
+        (u64::from(audio.duration()) * 1000)
+            .checked_div(u64::from(audio.spec().sample_rate))
+            .filter(|ms| *ms > 0)
+    };
+    // The tracks are finalized before the playback mix and meeting metadata.
+    duration(PLAYBACK_FILE).or_else(|| Some(duration(MIC_FILE)?.max(duration(TEAMS_FILE)?)))
 }
 
 pub(crate) fn mix_tracks(directory: &Path) -> Result<()> {

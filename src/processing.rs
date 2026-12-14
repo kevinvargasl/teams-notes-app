@@ -80,6 +80,34 @@ fn download_verified(path: &Path, url: &str, sha256: &str) -> Result<()> {
     Ok(())
 }
 
+// whisper-rs 0.16 allocates a C string on every set_language call.
+fn spanish_params(mode: TranscriptionMode) -> &'static FullParams<'static, 'static> {
+    use std::sync::OnceLock;
+    static GREEDY: OnceLock<FullParams<'static, 'static>> = OnceLock::new();
+    static BEAM: OnceLock<FullParams<'static, 'static>> = OnceLock::new();
+    let cache = match mode {
+        TranscriptionMode::Greedy => &GREEDY,
+        TranscriptionMode::BeamSearch => &BEAM,
+    };
+    cache.get_or_init(|| {
+        let mut params = FullParams::new(match mode {
+            TranscriptionMode::Greedy => SamplingStrategy::Greedy { best_of: 1 },
+            TranscriptionMode::BeamSearch => SamplingStrategy::BeamSearch {
+                beam_size: 5,
+                patience: -1.0,
+            },
+        });
+        params.set_language(Some("es"));
+        params.set_no_context(true);
+        params.set_print_progress(false);
+        params.set_print_realtime(false);
+        params.set_print_timestamps(false);
+        params.set_suppress_blank(true);
+        params.set_suppress_nst(true);
+        params
+    })
+}
+
 pub(crate) fn transcribe(
     directory: &Path,
     model: &Path,
@@ -87,14 +115,30 @@ pub(crate) fn transcribe(
     use_vad: bool,
 ) -> Result<Vec<Segment>> {
     // Loading several models in parallel competes for the same GPU memory.
-    static WHISPER: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _guard = WHISPER
+    static WHISPER: std::sync::Mutex<Option<WhisperVadContext>> = std::sync::Mutex::new(None);
+    let mut cached_vad = WHISPER
         .lock()
         .map_err(|_| anyhow::anyhow!("No se pudo iniciar Whisper"))?;
     whisper_rs::install_logging_hooks();
     let whisper = WhisperContext::new_with_params(model, WhisperContextParameters::default())
         .context("No se pudo abrir el modelo de Whisper")?;
     let vad_model = model.with_file_name(VAD_MODEL_FILE);
+    let params = spanish_params(mode);
+    // Both tracks use the same model. Silero resets its state on each detection.
+    if use_vad && cached_vad.is_none() {
+        ensure!(
+            vad_model.is_file(),
+            "Descarga la detección de voz en Configuración → Transcripción"
+        );
+        let path = vad_model
+            .to_str()
+            .context("Ruta del modelo de detección de voz no válida")?;
+        *cached_vad = Some(
+            WhisperVadContext::new(path, WhisperVadContextParams::default())
+                .context("No se pudo abrir el modelo de detección de voz")?,
+        );
+    }
+    let mut vad = if use_vad { cached_vad.as_mut() } else { None };
     let mut segments = Vec::new();
 
     for (source, file) in [
@@ -104,21 +148,6 @@ pub(crate) fn transcribe(
         let mut audio = WavReader::open(directory.join(file))?;
         let mut samples = audio.samples::<i16>();
         let mut state = whisper.create_state()?;
-        let mut vad = if use_vad {
-            ensure!(
-                vad_model.is_file(),
-                "Descarga la detección de voz en Configuración → Transcripción"
-            );
-            let path = vad_model
-                .to_str()
-                .context("Ruta del modelo de detección de voz no válida")?;
-            Some(
-                WhisperVadContext::new(path, WhisperVadContextParams::default())
-                    .context("No se pudo abrir el modelo de detección de voz")?,
-            )
-        } else {
-            None
-        };
         let mut offset_ms = 0;
         // Bound memory use independently of the meeting length.
         let chunk_samples = RATE as usize * 60 * 5;
@@ -164,21 +193,7 @@ pub(crate) fn transcribe(
                 }
                 let segment_offset = offset_ms + first as u64 * 1000 / u64::from(RATE);
                 let region_end = offset_ms + end as u64 * 1000 / u64::from(RATE);
-                let mut params = FullParams::new(match mode {
-                    TranscriptionMode::Greedy => SamplingStrategy::Greedy { best_of: 1 },
-                    TranscriptionMode::BeamSearch => SamplingStrategy::BeamSearch {
-                        beam_size: 5,
-                        patience: -1.0,
-                    },
-                });
-                params.set_language(Some("es"));
-                params.set_no_context(true);
-                params.set_print_progress(false);
-                params.set_print_realtime(false);
-                params.set_print_timestamps(false);
-                params.set_suppress_blank(true);
-                params.set_suppress_nst(true);
-                state.full(params, &samples[first..end])?;
+                state.full(params.clone(), &samples[first..end])?;
                 for segment in state.as_iter() {
                     let text = segment.to_str_lossy()?.trim().to_owned();
                     if !text.is_empty() {

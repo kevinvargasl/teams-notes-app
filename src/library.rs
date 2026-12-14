@@ -1,7 +1,8 @@
 use std::{
-    fs::{self, File},
-    io::{BufReader, BufWriter, Write},
+    fs,
+    io::{BufWriter, Write},
     path::{Path, PathBuf},
+    sync::{Arc, OnceLock},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -137,7 +138,7 @@ pub(crate) struct Meeting {
     pub(crate) duration_ms: u64,
     pub(crate) markers: Vec<Marker>,
     pub(crate) recording_warning: Option<String>,
-    pub(crate) transcript: Option<Vec<Segment>>,
+    pub(crate) transcript: Option<Arc<Vec<Segment>>>,
     pub(crate) summary: Option<Summary>,
     #[serde(default)]
     pub(crate) summary_stale: bool,
@@ -173,7 +174,7 @@ impl Meeting {
 
     pub(crate) fn delete_transcript_block(&mut self, ids: std::ops::RangeInclusive<usize>) {
         if let Some(segments) = &mut self.transcript {
-            segments.retain(|segment| !ids.contains(&segment.id));
+            Arc::make_mut(segments).retain(|segment| !ids.contains(&segment.id));
             self.mark_transcript_outputs_stale();
         }
     }
@@ -186,7 +187,7 @@ impl Meeting {
         let Some(segments) = &mut self.transcript else {
             return;
         };
-        let mut block = segments
+        let mut block = Arc::make_mut(segments)
             .iter_mut()
             .filter(|segment| ids.contains(&segment.id));
         let Some(first) = block.next() else { return };
@@ -259,13 +260,48 @@ pub(crate) struct ActionItem {
     pub(crate) segment_ids: Vec<usize>,
 }
 
+#[derive(Deserialize)]
+pub(crate) struct MeetingEntry {
+    pub(crate) id: Uuid,
+    pub(crate) title: String,
+    pub(crate) created: u64,
+    pub(crate) duration_ms: u64,
+    #[serde(skip)]
+    pub(crate) loaded: Option<Meeting>,
+    #[serde(skip)]
+    pub(crate) search_text: Arc<OnceLock<String>>,
+}
+
+impl MeetingEntry {
+    pub(crate) fn from_meeting(meeting: Meeting) -> Self {
+        Self {
+            id: meeting.id,
+            title: meeting.title.clone(),
+            created: meeting.created,
+            duration_ms: meeting.duration_ms,
+            loaded: Some(meeting),
+            search_text: Arc::default(),
+        }
+    }
+
+    pub(crate) fn load(&mut self, library: &Library) -> Result<&Meeting> {
+        if self.loaded.is_none() {
+            let mut meeting = library.read_meeting(self.id)?;
+            meeting.duration_ms = self.duration_ms;
+            self.loaded = Some(meeting);
+        }
+        self.loaded.as_ref().context("No se pudo abrir la reunión")
+    }
+}
+
+#[derive(Clone)]
 pub(crate) struct Library {
     root: PathBuf,
 }
 
 #[derive(Default)]
 pub(crate) struct LoadedMeetings {
-    pub(crate) meetings: Vec<Meeting>,
+    pub(crate) meetings: Vec<MeetingEntry>,
     pub(crate) errors: Vec<String>,
 }
 
@@ -326,8 +362,14 @@ impl Library {
             };
             let folder = entry.path();
             if folder.is_dir() {
-                match read_json(&folder.join("meeting.json")) {
-                    Ok(meeting) => loaded.meetings.push(meeting),
+                match read_json::<MeetingEntry>(&folder.join("meeting.json")) {
+                    Ok(mut meeting) => {
+                        if meeting.duration_ms == 0 {
+                            meeting.duration_ms =
+                                crate::audio::playback_duration_ms(&folder).unwrap_or(0);
+                        }
+                        loaded.meetings.push(meeting);
+                    }
                     Err(error) => loaded.errors.push(format!("{error:#}")),
                 }
             }
@@ -336,6 +378,22 @@ impl Library {
             .meetings
             .sort_by_key(|meeting| std::cmp::Reverse(meeting.created));
         Ok(loaded)
+    }
+
+    fn read_meeting(&self, id: Uuid) -> Result<Meeting> {
+        read_json(&self.meeting_dir(id).join("meeting.json"))
+    }
+
+    pub(crate) fn search_text(&self, id: Uuid) -> Result<String> {
+        let meeting = self.read_meeting(id)?;
+        let mut text = String::new();
+        if let Some(segments) = meeting.transcript {
+            for segment in segments.iter() {
+                text.push_str(&segment.text.to_lowercase());
+                text.push('\0');
+            }
+        }
+        Ok(text)
     }
 
     pub(crate) fn save_meeting(&self, meeting: &Meeting) -> Result<()> {
@@ -352,8 +410,8 @@ impl Library {
 
 fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
     let context = || format!("No se pudo leer {}", path.display());
-    let file = File::open(path).with_context(context)?;
-    serde_json::from_reader(BufReader::new(file)).with_context(context)
+    let bytes = fs::read(path).with_context(context)?;
+    serde_json::from_slice(&bytes).with_context(context)
 }
 
 fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
@@ -362,7 +420,7 @@ fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
         .context("No se encontró la carpeta de destino")?;
     let mut temp = tempfile::NamedTempFile::new_in(parent)?;
     {
-        let mut writer = BufWriter::new(temp.as_file_mut());
+        let mut writer = BufWriter::with_capacity(128 * 1024, temp.as_file_mut());
         serde_json::to_writer(&mut writer, value)?;
         writer.flush()?;
     }
@@ -374,11 +432,12 @@ fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{AudioSource, Library, Marker, Meeting, Segment, Settings};
+    use std::sync::Arc;
 
     #[test]
     fn deleted_block_stays_out_of_the_saved_transcript_without_shifting_times() {
         let mut meeting = Meeting::new("Grabación de prueba".into());
-        meeting.transcript = Some(
+        meeting.transcript = Some(Arc::new(
             (1..=4)
                 .map(|id| Segment {
                     id,
@@ -389,7 +448,7 @@ mod tests {
                     edited_block_end: None,
                 })
                 .collect(),
-        );
+        ));
         meeting.markers.push(Marker {
             id: uuid::Uuid::new_v4(),
             ms: 2_000,

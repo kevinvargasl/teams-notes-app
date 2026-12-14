@@ -1,5 +1,5 @@
 use gpui_kit::base::{Link, SelectableText, StyledExt};
-use std::{ops::Range, time::Duration};
+use std::{ops::Range, rc::Rc, time::Duration};
 
 use gpui_kit::component::{
     ActiveTheme, Disableable, Icon, Selectable, Sizable, ThemeMode,
@@ -32,18 +32,19 @@ use super::{
 };
 use crate::library::{Meeting, Provider, Segment, TranscriptionMode};
 
-const TRANSCRIPT_NOTICE: &str =
-    "Transcripción generada con IA. Puede contener errores; consulta el audio para verificarla.";
+const TRANSCRIPT_NOTICE: &str = "Transcripción con IA · Verifica el texto con el audio.";
 const MIN_REFERENCE_GAP_MS: u64 = 15_000;
 
 pub(super) struct TranscriptViewport {
     list: ListState,
+    ranges: Rc<[Range<usize>]>,
     show_controls: bool,
     rem_size: Pixels,
 }
 
 impl TranscriptViewport {
-    pub(super) fn remeasure(&self) {
+    pub(super) fn remeasure(&mut self) {
+        self.ranges = Rc::default();
         self.list.remeasure();
     }
 
@@ -159,27 +160,78 @@ impl Render for Workspace {
                     } else if let Some(meeting) = selected {
                         self.detail(meeting, window, cx).into_any_element()
                     } else {
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .p_6()
-                            .gap_2()
-                            .child(div().text_lg().font_semibold().child("Tus reuniones"))
-                            .child(muted(
-                                if self.meetings.is_empty() {
-                                    "Abre una llamada en Teams y selecciona Grabar."
-                                } else {
-                                    "Selecciona una reunión de la lista para ver su contenido."
-                                },
-                                cx,
-                            ))
-                            .into_any_element()
+                        self.home(cx).into_any_element()
                     }),
             )
     }
 }
 
 impl Workspace {
+    fn home(&self, cx: &Context<Self>) -> Div {
+        let title = match &self.capture {
+            Some((_, capture)) if capture.is_paused() => "Grabación en pausa",
+            Some(_) => "Grabación en curso",
+            None if self.pending_save.is_some() => "Guardando grabación…",
+            None => "Graba una reunión",
+        };
+        v_flex()
+            .flex_1()
+            .min_w_0()
+            .items_center()
+            .justify_center()
+            .gap_6()
+            .p_4()
+            .child(
+                h_flex()
+                    .w_full()
+                    .max_w(rems(37.))
+                    .justify_center()
+                    .items_center()
+                    .gap_1()
+                    .children((0..85).map(|i| {
+                        let distance = (i as f32 - 42.).abs() / 42.;
+                        let height = 4.
+                            + (1. - distance).powf(1.7)
+                                * (20. + 65. * (i as f32 * 2.18).sin().abs());
+                        div()
+                            .w(rems(0.1875))
+                            .rounded_full()
+                            .h(rems(height / 16.))
+                            .bg(cx.theme().primary.opacity(0.16 + 0.84 * (1. - distance)))
+                    })),
+            )
+            .child(
+                v_flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().text_2xl().font_semibold().child(title))
+                    .when(
+                        self.capture.is_none() && self.pending_save.is_none(),
+                        |view| {
+                            view.child(muted(
+                                "Entra a una llamada de Teams y empieza a grabar.",
+                                cx,
+                            ))
+                        },
+                    ),
+            )
+            .when(
+                self.capture.is_none() && self.pending_save.is_none(),
+                |view| {
+                    view.child(
+                        regular_button("home-record")
+                            .primary()
+                            .icon(Icon::default().path("icons/mic.svg"))
+                            .label("Iniciar grabación")
+                            .loading(self.starting)
+                            .disabled(self.starting)
+                            .on_click(cx.listener(|this, _, window, cx| this.record(window, cx))),
+                    )
+                },
+            )
+            .child(muted("El audio y la transcripción se guardan en tu Mac.", cx).text_xs())
+    }
+
     fn toolbar(&self, cx: &Context<Self>) -> impl IntoElement {
         let toolbar = h_flex()
             .min_h_12()
@@ -190,89 +242,142 @@ impl Workspace {
             .border_b_1()
             .border_color(cx.theme().border);
         if let Some((meeting, active)) = self.capture.as_ref() {
-            let [mic, teams] = active.signals();
+            let paused = active.is_paused();
+            let mic_muted = active.is_mic_muted();
+            let [mic, teams] = active.levels();
+            let [mic_warning, teams_warning] = active.input_warnings();
+            let color = if paused {
+                cx.theme().warning
+            } else {
+                cx.theme().button_danger
+            };
+            let mic_action = if mic_muted {
+                "Activar micrófono"
+            } else {
+                "Silenciar micrófono"
+            };
             toolbar
-                .child(div().font_semibold().child(if active.is_paused() {
-                    "En pausa"
-                } else {
-                    "Grabando"
-                }))
                 .child(
-                    div()
-                        .font_family(cx.theme().mono_font_family.clone())
-                        .text_sm()
-                        .child(timestamp(active.elapsed_ms())),
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            div()
+                                .size_4()
+                                .rounded_full()
+                                .bg(color.opacity(0.12))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(div().size_2().rounded_full().bg(color)),
+                        )
+                        .child(div().font_semibold().child(if paused {
+                            "En pausa"
+                        } else {
+                            "Grabando"
+                        }))
+                        .child(
+                            div()
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .child(timestamp(active.elapsed_ms())),
+                        ),
                 )
-                .child(muted(format!("Micrófono · {mic}"), cx))
-                .child(muted(format!("Teams · {teams}"), cx))
+                .child(
+                    h_flex()
+                        .gap_3()
+                        .pl_2()
+                        .border_l_1()
+                        .border_color(cx.theme().border)
+                        .child(
+                            compact_button("mute-record-mic")
+                                .ghost()
+                                .selected(mic_muted)
+                                .icon(Icon::default().path(if mic_muted {
+                                    "icons/mic-off.svg"
+                                } else {
+                                    "icons/mic.svg"
+                                }))
+                                .accessibility_label(mic_action)
+                                .tooltip(mic_action)
+                                .when(mic_muted, |button| button.text_color(cx.theme().danger))
+                                .child(input_meter(
+                                    if mic_muted { "Silenciado" } else { "Mic" },
+                                    mic,
+                                    mic_warning,
+                                    cx,
+                                ))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some((_, capture)) = &mut this.capture {
+                                        capture.toggle_mic_mute();
+                                        cx.notify();
+                                    }
+                                })),
+                        )
+                        .child(input_meter("Teams", teams, teams_warning, cx)),
+                )
                 .child(div().flex_1())
                 .child(
-                    compact_button("marker-record")
-                        .label(format!("Añadir marcador ({})", meeting.markers.len()))
-                        .tooltip("Añadir marcador · ⌘⇧M")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.add_marker(&AddMarker, window, cx)
-                        })),
-                )
-                .child(
-                    icon_button(
-                        "mute-record-mic",
-                        if active.is_mic_muted() {
-                            "icons/mic-off.svg"
-                        } else {
-                            "icons/mic.svg"
-                        },
-                        if active.is_mic_muted() {
-                            "Activar micrófono en la grabación"
-                        } else {
-                            "Silenciar micrófono en la grabación"
-                        },
-                    )
-                    .ghost()
-                    .selected(active.is_mic_muted())
-                    .when(active.is_mic_muted(), |button| {
-                        button.text_color(cx.theme().button_danger)
-                    })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if let Some((_, capture)) = this.capture.as_ref() {
-                            capture.toggle_mic_mute();
-                        }
-                        cx.notify();
-                    })),
-                )
-                .child(
-                    if active.is_paused() {
-                        icon_button("pause-record", "icons/play.svg", "Reanudar grabación")
-                    } else {
-                        icon_button("pause-record", "icons/pause.svg", "Pausar grabación")
-                    }
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if let Some((_, capture)) = this.capture.as_ref() {
-                            capture.toggle_pause();
-                        }
-                        cx.notify();
-                    })),
-                )
-                .child(
-                    icon_button("stop-record", "icons/square.svg", "Detener grabación")
-                        .danger()
-                        .on_click(cx.listener(|this, _, window, cx| this.finish(window, cx))),
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            compact_button("marker-record")
+                                .outline()
+                                .h_8()
+                                .icon(Icon::default().path("icons/bookmark-plus.svg"))
+                                .child("Marcar")
+                                .child(
+                                    div()
+                                        .px_1()
+                                        .rounded_sm()
+                                        .bg(cx.theme().muted)
+                                        .child(meeting.markers.len().to_string()),
+                                )
+                                .tooltip("Añadir marcador · ⌘⇧M")
+                                .disabled(paused)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.add_marker(&AddMarker, window, cx)
+                                })),
+                        )
+                        .child(
+                            compact_button("pause-record")
+                                .outline()
+                                .h_8()
+                                .icon(Icon::default().path(if paused {
+                                    "icons/play.svg"
+                                } else {
+                                    "icons/pause.svg"
+                                }))
+                                .label(if paused { "Reanudar" } else { "Pausar" })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some((_, capture)) = &mut this.capture {
+                                        capture.toggle_pause();
+                                        cx.notify();
+                                    }
+                                })),
+                        )
+                        .child(
+                            compact_button("stop-record")
+                                .danger()
+                                .h_8()
+                                .icon(Icon::default().path("icons/square.svg"))
+                                .label("Detener")
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.finish(window, cx)),
+                                ),
+                        ),
                 )
         } else {
             toolbar
-                .child(div().font_semibold().child("Reuniones"))
+                .child(div().text_lg().font_semibold().child("Reuniones"))
                 .child(div().flex_1())
                 .child(
                     Button::new("start-record")
                         .cursor_pointer()
                         .large()
-                        .size_10()
-                        .p_0()
-                        .ghost()
+                        .h_8().px_3().outline().label("Grabar")
                         .icon(
                             Icon::default()
                                 .data(br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="2"/><circle cx="12" cy="12" r="5" fill="currentColor"/></svg>"#)
-                                .text_color(cx.theme().button_danger),
+                                .text_color(cx.theme().button_danger).size_4(),
                         )
                         .accessibility_label("Grabar")
                         .tooltip("Grabar")
@@ -290,8 +395,7 @@ impl Workspace {
         let mut rows =
             self.sidebar_indices
                 .iter()
-                .enumerate()
-                .map(|(index, &meeting_index)| {
+                .map(|&meeting_index| {
                     let meeting = &self.meetings[meeting_index];
                     let id = meeting.id;
                     let selected = !self.preferences && self.selected == Some(id);
@@ -299,14 +403,13 @@ impl Workspace {
                         regular_button(SharedString::from(format!("meeting-{id}")))
                             .w_full()
                             .h_auto()
-                            .px_2()
-                            .py_0()
-                            .pb_2()
+                            .px_3()
+                            .py_2()
                             .ghost()
                             .selected(selected)
                             .when(selected, |button| {
                                 button
-                                    .bg(cx.theme().transparent)
+                                    .bg(cx.theme().primary.opacity(0.09))
                                     .text_color(cx.theme().primary)
                             })
                             .accessibility_label(meeting.title.clone())
@@ -315,8 +418,8 @@ impl Workspace {
                                     .w_full()
                                     .min_w_0()
                                     .gap_0()
-                                    .text_center()
-                                    .child(h_flex().h_7().justify_center().child(
+                                    .items_start()
+                                    .child(h_flex().h_7().font_medium().child(
                                         div().min_w_0().truncate().child(meeting.title.clone()),
                                     ))
                                     .child(
@@ -352,9 +455,6 @@ impl Workspace {
                         }))
                         .gap_0()
                         .py_1()
-                        .when(index > 0, |row| {
-                            row.border_t_1().border_color(cx.theme().border)
-                        })
                         .child(button)
                         .when(can_reorder, |row| {
                             row.on_drag(
@@ -380,14 +480,16 @@ impl Workspace {
                         })
                 })
                 .peekable();
-        let empty_message = if self.meetings.is_empty() {
+        let empty_message = if self.search_task.is_some() {
+            "Buscando reuniones…"
+        } else if self.meetings.is_empty() {
             "Todavía no hay reuniones."
         } else {
             "No se encontraron reuniones."
         };
         let no_results = rows.peek().is_none();
         v_flex()
-            .w_56()
+            .w_64()
             .flex_shrink_0()
             .min_h_0()
             .gap_3()
@@ -419,7 +521,7 @@ impl Workspace {
                             .selected(self.preferences)
                             .when(self.preferences, |button| {
                                 button
-                                    .bg(cx.theme().transparent)
+                                    .bg(cx.theme().primary.opacity(0.09))
                                     .text_color(cx.theme().primary)
                             })
                             .icon(Icon::default().path("icons/settings.svg"))
@@ -805,6 +907,9 @@ impl Workspace {
                         } else {
                             icon_button("play", "icons/play.svg", "Reproducir audio")
                         }
+                        .primary()
+                        .rounded_full()
+                        .size_8()
                         .disabled(disabled)
                         .on_click(cx.listener(
                             move |this, _, window, cx| {
@@ -918,7 +1023,10 @@ impl Workspace {
     ) -> impl IntoElement {
         let id = meeting.id;
         let work = self.jobs.get(&id);
-        let empty_transcript = meeting.transcript.as_ref().is_some_and(Vec::is_empty);
+        let empty_transcript = meeting
+            .transcript
+            .as_ref()
+            .is_some_and(|segments| segments.is_empty());
         let mut content = pane("summary");
         if let Some(summary) = meeting.summary.as_ref() {
             let text = summary.content.summary.clone();
@@ -1051,7 +1159,11 @@ impl Workspace {
             |_, _| false,
         );
         let open = *expanded.read(cx);
-        let transcript = meeting.transcript.as_deref().unwrap_or_default();
+        let transcript = meeting
+            .transcript
+            .as_deref()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
         let mut segments: Vec<_> = ids
             .iter()
             .filter_map(|id| {
@@ -1148,32 +1260,27 @@ impl Workspace {
         if let Some(segments) = &meeting.transcript
             && !segments.is_empty()
         {
-            let mut start = 0;
-            let ranges: Vec<_> = transcript_paragraphs(segments)
-                .map(|paragraph| {
-                    let range = start..start + paragraph.len();
-                    start = range.end;
-                    range
-                })
-                .collect();
-            let count = ranges.len();
             let show_controls = self.transcript_block_controls;
             let rem_size = window.rem_size();
-            let list_state = self.transcript_viewports.update(cx, |viewports, _| {
-                let viewport = viewports.entry(id).or_insert_with(|| {
-                    let viewport = TranscriptViewport {
-                        list: ListState::new(count, ListAlignment::Top, rem_size * 12.),
-                        show_controls,
-                        rem_size,
-                    };
-                    if self.transcript_search_open
-                        && let Some(found) =
-                            self.transcript_matches.get(self.transcript_match_index)
-                    {
-                        viewport.reveal(found.paragraph);
-                    }
-                    viewport
+            let (list_state, ranges) = self.transcript_viewports.update(cx, |viewports, _| {
+                let viewport = viewports.entry(id).or_insert_with(|| TranscriptViewport {
+                    ranges: Rc::default(),
+                    list: ListState::new(0, ListAlignment::Top, rem_size * 12.),
+                    show_controls,
+                    rem_size,
                 });
+                let rebuild = viewport.ranges.is_empty();
+                if rebuild {
+                    let mut start = 0;
+                    viewport.ranges = transcript_paragraphs(segments)
+                        .map(|paragraph| {
+                            let range = start..start + paragraph.len();
+                            start = range.end;
+                            range
+                        })
+                        .collect();
+                }
+                let count = viewport.ranges.len();
                 if viewport.list.item_count() != count {
                     viewport.list.reset(count);
                 } else if viewport.show_controls != show_controls || viewport.rem_size != rem_size {
@@ -1181,7 +1288,13 @@ impl Workspace {
                 }
                 viewport.show_controls = show_controls;
                 viewport.rem_size = rem_size;
-                viewport.list.clone()
+                if rebuild
+                    && self.transcript_search_open
+                    && let Some(found) = self.transcript_matches.get(self.transcript_match_index)
+                {
+                    viewport.reveal(found.paragraph);
+                }
+                (viewport.list.clone(), viewport.ranges.clone())
             });
             let scroll_to_top = list_state.clone();
             let id = meeting.id;
@@ -1201,7 +1314,7 @@ impl Workspace {
                                 .flex_shrink_0()
                                 .child(
                                     Checkbox::new("transcript-block-controls")
-                                        .label("Mostrar tiempos y acciones")
+                                        .label("Mostrar tiempos")
                                         .checked(show_controls)
                                         .cursor_pointer()
                                         .on_click(cx.listener(|this, checked, _, cx| {
@@ -1253,9 +1366,8 @@ impl Workspace {
                                 list_state.clone(),
                                 cx.processor(move |this, index: usize, _, cx| {
                                     let paragraph = this
-                                        .meetings
-                                        .iter()
-                                        .find(|meeting| meeting.id == id)
+                                        .selected_meeting()
+                                        .filter(|meeting| meeting.id == id)
                                         .and_then(|meeting| meeting.transcript.as_ref())
                                         .and_then(|segments| segments.get(ranges[index].clone()));
                                     match paragraph {
@@ -1398,13 +1510,16 @@ impl Workspace {
         let first_id = first.id;
         let last_id = paragraph.last().map_or(first_id, |segment| segment.id);
         let text = paragraph_text(paragraph);
-        let initial = text.clone();
-        let highlights = self
+        let text = SharedString::from(text);
+        let start = self
             .transcript_matches
+            .partition_point(|found| found.paragraph < index);
+        let highlights = self.transcript_matches[start..]
             .iter()
+            .take_while(|found| self.transcript_search_open && found.paragraph == index)
             .enumerate()
-            .filter(|(_, found)| self.transcript_search_open && found.paragraph == index)
-            .map(|(position, found)| {
+            .map(|(offset, found)| {
+                let position = start + offset;
                 (
                     found.range.clone(),
                     HighlightStyle {
@@ -1424,18 +1539,22 @@ impl Workspace {
                     },
                 )
             });
-        v_flex()
+        let workspace = cx.weak_entity();
+        let busy = self.jobs.contains_key(&id);
+        h_flex()
+            .items_start()
             .w_full()
-            .gap_1()
-            .pb_6()
-            .when(self.transcript_block_controls, |content| {
-                content.child(
-                    self.jump(id, format!("paragraph-{}", first.id), first.start_ms, cx)
+            .gap_4()
+            .px_3()
+            .py_4()
+            .when(self.transcript_block_controls, |row| {
+                row.child(
+                    self.jump(id, format!("paragraph-{id}-{first_id}"), first.start_ms, cx)
                         .ghost()
-                        .self_start()
                         .px_0()
                         .font_normal()
                         .font_family(cx.theme().mono_font_family.clone())
+                        .text_sm()
                         .text_color(cx.theme().primary)
                         .accessibility_label(format!(
                             "Reproducir desde {}",
@@ -1445,74 +1564,59 @@ impl Workspace {
                 )
             })
             .child(
-                h_flex()
-                    .items_start()
-                    .gap_2()
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .cursor_text()
+                    .text_base()
+                    .line_height(rems(1.6))
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .cursor_text()
-                            .child(
-                                SelectableText::new(
-                                    SharedString::from(format!("transcript-text-{id}-{first_id}")),
-                                    text,
-                                )
-                                .highlights(highlights),
-                            )
-                            .line_height(rems(1.5)),
-                    )
-                    .when(self.transcript_block_controls, |row| {
-                        row.child(
-                            v_flex()
-                                .flex_shrink_0()
-                                .child(
-                                    icon_button(
-                                        SharedString::from(format!(
-                                            "edit-transcript-block-{id}-{first_id}"
-                                        )),
-                                        "icons/pencil.svg",
-                                        "Editar bloque…",
-                                    )
-                                    .ghost()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .disabled(self.jobs.contains_key(&id))
-                                    .on_click(cx.listener(
-                                        move |this, _, window, cx| {
-                                            this.edit_transcript_block(
-                                                id,
-                                                first_id..=last_id,
-                                                initial.clone(),
-                                                window,
-                                                cx,
-                                            );
-                                        },
-                                    )),
-                                )
-                                .child(
-                                    icon_button(
-                                        SharedString::from(format!(
-                                            "delete-transcript-block-{id}-{first_id}"
-                                        )),
-                                        "icons/trash.svg",
-                                        "Eliminar bloque…",
-                                    )
-                                    .ghost()
-                                    .text_color(cx.theme().button_danger)
-                                    .disabled(self.jobs.contains_key(&id))
-                                    .on_click(cx.listener(
-                                        move |this, _, window, cx| {
-                                            this.delete_transcript_block(
-                                                id,
-                                                first_id..=last_id,
-                                                window,
-                                                cx,
-                                            );
-                                        },
-                                    )),
-                                ),
+                        SelectableText::new(
+                            SharedString::from(format!("transcript-text-{id}-{first_id}")),
+                            text.clone(),
                         )
-                    }),
+                        .highlights(highlights),
+                    ),
+            )
+            .child(
+                icon_button(
+                    SharedString::from(format!("block-menu-{id}-{first_id}")),
+                    "icons/ellipsis.svg",
+                    "Acciones del bloque",
+                )
+                .ghost()
+                .text_color(cx.theme().muted_foreground)
+                .disabled(busy)
+                .dropdown_menu(move |menu, _, _| {
+                    let edit = workspace.clone();
+                    let delete = workspace.clone();
+                    let text = text.clone();
+                    menu.item(
+                        PopupMenuItem::new("Editar bloque…")
+                            .icon(Icon::default().path("icons/pencil.svg"))
+                            .on_click(move |_, window, cx| {
+                                let _ = edit.update(cx, |this, cx| {
+                                    this.edit_transcript_block(
+                                        id,
+                                        first_id..=last_id,
+                                        text.to_string(),
+                                        window,
+                                        cx,
+                                    )
+                                });
+                            }),
+                    )
+                    .item(
+                        PopupMenuItem::new("Eliminar bloque…")
+                            .danger()
+                            .icon(Icon::default().path("icons/trash.svg"))
+                            .on_click(move |_, window, cx| {
+                                let _ = delete.update(cx, |this, cx| {
+                                    this.delete_transcript_block(id, first_id..=last_id, window, cx)
+                                });
+                            }),
+                    )
+                }),
             )
     }
 
@@ -1524,8 +1628,10 @@ impl Workspace {
             && self.jobs.get(&id) != Some(&Work::Saving);
         let count = meeting.markers.len();
         pane("markers")
+            .px_6()
             .child(
                 h_flex()
+                    .flex_wrap()
                     .gap_2()
                     .child(
                         muted(
@@ -1536,37 +1642,35 @@ impl Workspace {
                             },
                             cx,
                         )
-                        .flex_1(),
+                        .flex_1()
+                        .font_semibold()
+                        .text_base()
+                        .text_color(cx.theme().foreground),
                     )
                     .child(
-                        icon_button(
-                            "mark-playback",
-                            "icons/bookmark-plus.svg",
-                            "Marcar posición",
-                        )
-                        .ghost()
-                        .disabled(!can_mark)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.add_marker(&AddMarker, window, cx)
-                        })),
+                        regular_button("mark-playback")
+                            .icon(Icon::default().path("icons/bookmark-plus.svg"))
+                            .primary()
+                            .label("Marcar posición")
+                            .disabled(!can_mark)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.add_marker(&AddMarker, window, cx)
+                            })),
                     )
                     .child(
-                        icon_button(
-                            "generate-markers",
-                            "icons/refresh-cw.svg",
-                            "Generar marcadores…",
-                        )
-                        .ghost()
-                        .disabled(
-                            self.jobs.contains_key(&id)
-                                || !meeting
-                                    .transcript
-                                    .as_ref()
-                                    .is_some_and(|segments| !segments.is_empty()),
-                        )
-                        .on_click(cx.listener(
-                            move |this, _, window, cx| this.request_markers(id, window, cx),
-                        )),
+                        regular_button("generate-markers")
+                            .outline()
+                            .label("Generar con IA")
+                            .disabled(
+                                self.jobs.contains_key(&id)
+                                    || !meeting
+                                        .transcript
+                                        .as_ref()
+                                        .is_some_and(|segments| !segments.is_empty()),
+                            )
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.request_markers(id, window, cx)
+                            })),
                     ),
             )
             .when(
@@ -1602,44 +1706,92 @@ impl Workspace {
                 let delete_label = label.clone();
                 h_flex()
                     .id(SharedString::from(format!("marker-row-{marker_id}")))
-                    .gap_2()
-                    .rounded(cx.theme().radius)
-                    .hover(|row| row.bg(cx.theme().muted))
+                    .gap_4()
+                    .py_3()
+                    .border_t_1()
+                    .border_color(cx.theme().border)
                     .child(
                         self.jump(id, format!("marker-{marker_id}"), marker.ms, cx)
+                            .icon(Icon::default().path("icons/play.svg"))
+                            .text_color(cx.theme().primary)
                             .flex_shrink_0(),
                     )
-                    .child(div().min_w_0().truncate().child(label.clone()))
                     .child(
-                        icon_button(
-                            SharedString::from(format!("edit-{marker_id}")),
-                            "icons/pencil.svg",
-                            "Renombrar marcador…",
-                        )
-                        .ghost()
-                        .text_color(cx.theme().muted_foreground)
-                        .flex_shrink_0()
-                        .on_click(cx.listener(
-                            move |this, _, window, cx| {
-                                this.edit(Edit::Marker(id, marker_id), label.clone(), window, cx)
-                            },
-                        )),
+                        v_flex()
+                            .min_w_0()
+                            .flex_1()
+                            .gap_1()
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .font_semibold()
+                                            .child(label.clone()),
+                                    )
+                                    .when(marker.generated, |row| {
+                                        row.child(
+                                            div()
+                                                .text_xs()
+                                                .rounded_md()
+                                                .px_1()
+                                                .bg(cx.theme().muted)
+                                                .child("IA"),
+                                        )
+                                    }),
+                            )
+                            .when_some(marker_excerpt(meeting, marker.ms), |col, text| {
+                                col.child(muted(text.to_owned(), cx).truncate().text_sm())
+                            }),
                     )
                     .child(
-                        icon_button(
-                            SharedString::from(format!("delete-marker-{marker_id}")),
-                            "icons/trash.svg",
-                            "Eliminar marcador…",
-                        )
-                        .ghost()
-                        .text_color(cx.theme().muted_foreground)
-                        .flex_shrink_0()
-                        .disabled(self.jobs.get(&id) == Some(&Work::GeneratingMarkers))
-                        .on_click(cx.listener(
-                            move |this, _, window, cx| {
-                                this.delete_marker(id, marker_id, delete_label.clone(), window, cx)
-                            },
-                        )),
+                        v_flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                icon_button(
+                                    SharedString::from(format!("edit-{marker_id}")),
+                                    "icons/pencil.svg",
+                                    "Renombrar marcador…",
+                                )
+                                .ghost()
+                                .text_color(cx.theme().muted_foreground)
+                                .flex_shrink_0()
+                                .on_click(cx.listener(
+                                    move |this, _, window, cx| {
+                                        this.edit(
+                                            Edit::Marker(id, marker_id),
+                                            label.clone(),
+                                            window,
+                                            cx,
+                                        )
+                                    },
+                                )),
+                            )
+                            .child(
+                                icon_button(
+                                    SharedString::from(format!("delete-marker-{marker_id}")),
+                                    "icons/trash.svg",
+                                    "Eliminar marcador…",
+                                )
+                                .ghost()
+                                .text_color(cx.theme().muted_foreground)
+                                .flex_shrink_0()
+                                .disabled(self.jobs.get(&id) == Some(&Work::GeneratingMarkers))
+                                .on_click(cx.listener(
+                                    move |this, _, window, cx| {
+                                        this.delete_marker(
+                                            id,
+                                            marker_id,
+                                            delete_label.clone(),
+                                            window,
+                                            cx,
+                                        )
+                                    },
+                                )),
+                            ),
                     )
             }))
             .overflow_y_scrollbar()
@@ -1658,6 +1810,49 @@ impl Workspace {
                 this.play(id, PlaybackCommand::Jump(position), window, cx)
             }))
     }
+}
+
+fn input_meter(
+    label: &'static str,
+    levels: [f32; 6],
+    warning: Option<&'static str>,
+    cx: &Context<Workspace>,
+) -> Div {
+    let meter = h_flex().gap_2().text_xs().child(label);
+    if let Some(warning) = warning {
+        return meter.child(div().text_color(cx.theme().danger).child(warning));
+    }
+    meter.child(h_flex().h_5().gap(rems(0.125)).children(levels.map(|peak| {
+        let color = if peak > 0.003 {
+            cx.theme().success
+        } else {
+            cx.theme().muted_foreground.opacity(0.45)
+        };
+        div()
+            .w(rems(0.1875))
+            .rounded_full()
+            .bg(color)
+            .h(rems(0.1875 + peak.sqrt() * 0.9375))
+    })))
+}
+
+fn marker_excerpt(meeting: &Meeting, ms: u64) -> Option<&str> {
+    let segments = meeting.transcript.as_ref()?;
+    let next = segments.partition_point(|segment| segment.start_ms <= ms);
+    let previous = segments[..next]
+        .iter()
+        .rev()
+        .find(|segment| !segment.text.is_empty());
+    let following = segments[next..]
+        .iter()
+        .find(|segment| !segment.text.is_empty());
+    previous
+        .into_iter()
+        .chain(following)
+        .min_by_key(|segment| {
+            segment.start_ms.saturating_sub(ms) + ms.saturating_sub(segment.end_ms)
+        })
+        .map(|segment| segment.text.as_str())
 }
 
 fn paragraph_text(segments: &[Segment]) -> String {
@@ -1906,7 +2101,7 @@ mod tests {
         second.id = 2;
         let mut third = segment("Otro bloque", 4_001);
         third.id = 3;
-        meeting.transcript = Some(vec![segment("Primera frase", 0), second, third]);
+        meeting.transcript = Some(vec![segment("Primera frase", 0), second, third].into());
 
         meeting.edit_transcript_block(1..=2, "Texto corregido".into());
         let segments = meeting.transcript.unwrap();

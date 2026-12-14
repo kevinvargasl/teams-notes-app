@@ -27,7 +27,10 @@ use uuid::Uuid;
 use crate::{
     agent_options::{self, AgentOptions, DEFAULT},
     audio::{self, Capture, Playback},
-    library::{Library, LoadedMeetings, Marker, Meeting, Provider, Settings, TranscriptionMode},
+    library::{
+        Library, LoadedMeetings, Marker, Meeting, MeetingEntry, Provider, Settings,
+        TranscriptionMode,
+    },
     processing,
 };
 
@@ -138,7 +141,8 @@ impl SelectItem for AgentChoice {
 pub(crate) struct Workspace {
     library: Library,
     settings: Settings,
-    meetings: Vec<Meeting>,
+    meetings: Vec<MeetingEntry>,
+    search_task: Option<gpui_kit::Task<()>>,
     selected: Option<Uuid>,
     tab: Tab,
     preferences: bool,
@@ -315,6 +319,7 @@ impl Workspace {
             library,
             settings,
             sidebar_indices: (0..meetings.len()).collect(),
+            search_task: None,
             meetings,
             selected: None,
             tab: Tab::Transcript,
@@ -440,24 +445,68 @@ impl Workspace {
     fn selected_meeting(&self) -> Option<&Meeting> {
         self.meetings
             .iter()
-            .find(|meeting| Some(meeting.id) == self.selected)
+            .find(|entry| Some(entry.id) == self.selected)?
+            .loaded
+            .as_ref()
     }
 
-    fn refresh_meeting_search(&mut self, cx: &App) {
+    fn refresh_meeting_search(&mut self, cx: &mut Context<Self>) {
+        self.search_task = None;
         let query = self.search.read(cx).value().trim().to_lowercase();
-        self.sidebar_indices.clear();
-        for (index, meeting) in self.meetings.iter().enumerate() {
-            if query.is_empty()
-                || meeting.title.to_lowercase().contains(&query)
-                || meeting
-                    .transcript
-                    .iter()
-                    .flatten()
-                    .any(|segment| segment.text.to_lowercase().contains(&query))
-            {
-                self.sidebar_indices.push(index);
+        if query.is_empty() {
+            for entry in &mut self.meetings {
+                if entry.search_text.get().is_some()
+                    || std::sync::Arc::strong_count(&entry.search_text) > 1
+                {
+                    entry.search_text = Default::default();
+                }
             }
+            self.sidebar_indices = (0..self.meetings.len()).collect();
+            return;
         }
+        let entries: Vec<_> = self
+            .meetings
+            .iter()
+            .map(|entry| {
+                (
+                    entry.id,
+                    entry.title.to_lowercase(),
+                    entry.search_text.clone(),
+                )
+            })
+            .collect();
+        let library = self.library.clone();
+        let executor = cx.background_executor().clone();
+        // Replacing the task cancels the previous query before it can publish stale indices.
+        self.sidebar_indices.clear();
+        self.search_task = Some(cx.spawn(async move |weak, cx| {
+            executor.timer(Duration::from_millis(120)).await;
+            let indices = executor
+                .spawn(async move {
+                    let mut matches = Vec::new();
+                    for (index, (id, title, cache)) in entries.into_iter().enumerate() {
+                        if title.contains(&query) {
+                            matches.push(index);
+                            continue;
+                        }
+                        if cache.get().is_none()
+                            && let Ok(text) = library.search_text(id)
+                        {
+                            let _ = cache.set(text);
+                        }
+                        if cache.get().is_some_and(|text| text.contains(&query)) {
+                            matches.push(index);
+                        }
+                    }
+                    matches
+                })
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                this.search_task = None;
+                this.sidebar_indices = indices;
+                cx.notify();
+            });
+        }));
     }
 
     fn reorder_meeting(&mut self, dragged: Uuid, target: Uuid, cx: &mut Context<Self>) {
@@ -513,12 +562,27 @@ impl Workspace {
         if self.selected == id {
             return;
         }
+        if let Some(entry) = self.meetings.iter_mut().find(|entry| Some(entry.id) == id)
+            && let Err(error) = entry.load(&self.library)
+        {
+            self.report(error);
+            return;
+        }
         self.close_transcript_search(window, cx);
         self.playback = None;
         self.reset_timeline(window, cx);
         self.selected = id;
+        self.release_inactive_meetings();
         self.tab = Tab::Transcript;
         self.notice = None;
+    }
+
+    fn release_inactive_meetings(&mut self) {
+        for entry in &mut self.meetings {
+            if Some(entry.id) != self.selected && !self.jobs.contains_key(&entry.id) {
+                entry.loaded = None;
+            }
+        }
     }
 
     fn record(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -573,6 +637,9 @@ impl Workspace {
 
     fn add_marker(&mut self, _: &AddMarker, _: &mut Window, cx: &mut Context<Self>) {
         if let Some((meeting, capture)) = self.capture.as_mut() {
+            if capture.is_paused() {
+                return;
+            }
             let position = capture.elapsed_ms();
             let marker = Marker {
                 id: Uuid::new_v4(),
@@ -635,7 +702,7 @@ impl Workspace {
         let id = meeting.id;
         let finished = capture.finish()?;
         meeting.duration_ms = finished.duration_ms;
-        self.meetings.insert(0, meeting);
+        self.meetings.insert(0, MeetingEntry::from_meeting(meeting));
         self.jobs.insert(id, Work::Saving);
         self.pending_save = Some((id, finished));
         Ok(Some(id))
@@ -738,9 +805,8 @@ impl Workspace {
         self.notice = None;
         let path = self.library.model_path();
         let selected = self.selected.filter(|id| {
-            self.meetings
-                .iter()
-                .any(|meeting| meeting.id == *id && meeting.transcript.is_none())
+            self.selected_meeting()
+                .is_some_and(|meeting| meeting.id == *id && meeting.transcript.is_none())
         });
         let use_vad = self.settings.vad_enabled();
         let task = cx.background_spawn(async move { processing::download_model(&path, use_vad) });
@@ -767,7 +833,7 @@ impl Workspace {
         if self.jobs.contains_key(&id) {
             return;
         }
-        let Some(meeting) = self.meetings.iter().find(|meeting| meeting.id == id) else {
+        let Some(meeting) = self.selected_meeting().filter(|meeting| meeting.id == id) else {
             return;
         };
         let mut description = String::from(
@@ -813,9 +879,21 @@ impl Workspace {
         if !self
             .library
             .transcription_ready(self.settings.vad_enabled())
-            || !directory.join(audio::TEAMS_FILE).is_file()
         {
             return;
+        }
+        for (file, source) in [
+            (audio::MIC_FILE, "del micrófono"),
+            (audio::TEAMS_FILE, "de Teams"),
+        ] {
+            if !directory.join(file).is_file() {
+                self.errors.insert(
+                    id,
+                    format!("No se encontró el audio {source} para transcribir esta reunión."),
+                );
+                cx.notify();
+                return;
+            }
         }
         self.jobs.insert(id, Work::Transcribing);
         self.errors.remove(&id);
@@ -836,7 +914,7 @@ impl Workspace {
                             meeting.markers_stale =
                                 meeting.markers.iter().any(|marker| marker.generated);
                         }
-                        meeting.transcript = Some(segments);
+                        meeting.transcript = Some(segments.into());
                     })
                 });
                 match result {
@@ -865,6 +943,7 @@ impl Workspace {
                         this.errors.insert(id, format!("{error:#}"));
                     }
                 }
+                this.release_inactive_meetings();
                 cx.notify();
             });
         })
@@ -879,9 +958,8 @@ impl Workspace {
             return;
         };
         let regenerating = self
-            .meetings
-            .iter()
-            .any(|meeting| meeting.id == id && meeting.summary.is_some());
+            .selected_meeting()
+            .is_some_and(|meeting| meeting.id == id && meeting.summary.is_some());
         if self.settings.automatic && !regenerating {
             self.start_summary(id, provider, false, cx);
             return;
@@ -924,6 +1002,7 @@ impl Workspace {
             .meetings
             .iter()
             .find(|meeting| meeting.id == id)
+            .and_then(|entry| entry.loaded.as_ref())
             .and_then(|meeting| meeting.transcript.as_ref())
             .filter(|segments| !segments.is_empty())
             .cloned()
@@ -956,6 +1035,7 @@ impl Workspace {
                 if let Err(error) = result {
                     this.errors.insert(id, format!("{error:#}"));
                 }
+                this.release_inactive_meetings();
                 cx.notify();
             });
         })
@@ -992,6 +1072,7 @@ impl Workspace {
             .meetings
             .iter()
             .find(|meeting| meeting.id == id)
+            .and_then(|entry| entry.loaded.as_ref())
             .and_then(|meeting| meeting.transcript.as_ref())
             .filter(|segments| !segments.is_empty())
             .cloned()
@@ -1015,6 +1096,7 @@ impl Workspace {
                 if let Err(error) = result {
                     this.errors.insert(id, format!("{error:#}"));
                 }
+                this.release_inactive_meetings();
                 cx.notify();
             });
         })
@@ -1028,19 +1110,32 @@ impl Workspace {
             .iter_mut()
             .find(|meeting| meeting.id == id)
             .context("No se encontró la reunión")?;
-        let mut updated = meeting.clone();
+        let mut updated = meeting.load(&self.library)?.clone();
         update(&mut updated);
         self.library.save_meeting(&updated)?;
-        *meeting = updated;
+        *meeting = MeetingEntry::from_meeting(updated);
         Ok(())
     }
 
-    fn save_settings(&mut self, cx: &mut Context<Self>) {
+    fn update_settings(
+        &mut self,
+        cx: &mut Context<Self>,
+        update: impl FnOnce(&mut Settings),
+    ) -> bool {
+        let mut settings = self.settings.clone();
+        update(&mut settings);
         self.notice = None;
-        if let Err(error) = self.library.save_settings(&self.settings) {
-            self.report(error);
-        }
         cx.notify();
+        match self.library.save_settings(&settings) {
+            Ok(()) => {
+                self.settings = settings;
+                true
+            }
+            Err(error) => {
+                self.report(error);
+                false
+            }
+        }
     }
 
     fn open_recordings_folder(&mut self, cx: &mut Context<Self>) {
@@ -1109,11 +1204,13 @@ impl Workspace {
     }
 
     fn set_provider(&mut self, provider: Provider, window: &mut Window, cx: &mut Context<Self>) {
-        if self.settings.provider != Some(provider) {
-            self.settings.provider = Some(provider);
-            self.settings.automatic = false;
-            self.settings.automatic_markers = false;
-            self.save_settings(cx);
+        if self.settings.provider != Some(provider)
+            && self.update_settings(cx, |settings| {
+                settings.provider = Some(provider);
+                settings.automatic = false;
+                settings.automatic_markers = false;
+            })
+        {
             self.check_provider(cx);
             self.refresh_agent_options(window, cx);
         }
@@ -1229,24 +1326,29 @@ impl Workspace {
                 }
                 if let SelectEvent::Confirm(Some(value)) = event {
                     let value = (value != DEFAULT).then(|| value.clone());
-                    let preferences = this.settings.agent_mut(provider);
+                    let preferences = this.settings.agent(provider);
                     if preferences.model == value {
                         return;
                     }
-                    preferences.model = value;
-                    preferences.effort = None;
-                    this.save_settings(cx);
+                    this.update_settings(cx, |settings| {
+                        let preferences = settings.agent_mut(provider);
+                        preferences.model = value;
+                        preferences.effort = None;
+                    });
                     this.refresh_agent_options(window, cx);
                 }
             }),
-            cx.subscribe_in(&effort, window, move |this, _, event, _, cx| {
+            cx.subscribe_in(&effort, window, move |this, _, event, window, cx| {
                 if this.settings.provider != Some(provider) {
                     return;
                 }
-                if let SelectEvent::Confirm(Some(value)) = event {
-                    this.settings.agent_mut(provider).effort =
-                        (value != DEFAULT).then(|| value.clone());
-                    this.save_settings(cx);
+                if let SelectEvent::Confirm(Some(value)) = event
+                    && !this.update_settings(cx, |settings| {
+                        settings.agent_mut(provider).effort =
+                            (value != DEFAULT).then(|| value.clone());
+                    })
+                {
+                    this.refresh_agent_options(window, cx);
                 }
             }),
         ];
@@ -1259,8 +1361,7 @@ impl Workspace {
             return;
         };
         if !enabled {
-            self.settings.automatic = false;
-            self.save_settings(cx);
+            self.update_settings(cx, |settings| settings.automatic = false);
             return;
         }
         let weak = cx.weak_entity();
@@ -1273,13 +1374,12 @@ impl Workspace {
                 .footer(view::confirmation_footer("Activar", ButtonVariant::Primary))
                 .cancel_text("Cancelar")
                 .on_ok(move |_, _, cx| {
-                    let _ = weak.update(cx, |this, cx| {
+                    weak.update(cx, |this, cx| {
                         if this.settings.provider == Some(provider) {
-                            this.settings.automatic = true;
-                            this.save_settings(cx);
+                            return this.update_settings(cx, |settings| settings.automatic = true);
                         }
-                    });
-                    true
+                        false
+                    }).unwrap_or(false)
                 })
         });
     }
@@ -1294,8 +1394,7 @@ impl Workspace {
             return;
         };
         if !enabled {
-            self.settings.automatic_markers = false;
-            self.save_settings(cx);
+            self.update_settings(cx, |settings| settings.automatic_markers = false);
             return;
         }
         let weak = cx.weak_entity();
@@ -1308,74 +1407,49 @@ impl Workspace {
                 .footer(view::confirmation_footer("Activar", ButtonVariant::Primary))
                 .cancel_text("Cancelar")
                 .on_ok(move |_, _, cx| {
-                    let _ = weak.update(cx, |this, cx| {
+                    weak.update(cx, |this, cx| {
                         if this.settings.provider == Some(provider) {
-                            this.settings.automatic_markers = true;
-                            this.save_settings(cx);
+                            return this.update_settings(cx, |settings| settings.automatic_markers = true);
                         }
-                    });
-                    true
+                        false
+                    }).unwrap_or(false)
                 })
         });
     }
 
     fn set_noise_reduction(&mut self, enabled: bool, cx: &mut Context<Self>) {
-        let mut settings = self.settings.clone();
-        settings.noise_reduction = enabled;
-        match self.library.save_settings(&settings) {
-            Ok(()) => self.settings = settings,
-            Err(error) => self.report(error),
-        }
-        cx.notify();
+        self.update_settings(cx, |settings| settings.noise_reduction = enabled);
     }
 
     fn set_detect_teams_call_end(&mut self, enabled: bool, cx: &mut Context<Self>) {
-        let mut settings = self.settings.clone();
-        settings.detect_teams_call_end = enabled;
-        match self.library.save_settings(&settings) {
-            Ok(()) => {
-                self.settings = settings;
-                if !enabled {
-                    self.clear_call_reminder();
-                    self.call_reminder = call_reminder::CallReminder::default();
-                } else if self.capture.is_some()
-                    && let Some(notifications) = &self.call_notifications
-                {
-                    notifications.request_permission();
-                }
-            }
-            Err(error) => self.report(error),
+        if !self.update_settings(cx, |settings| settings.detect_teams_call_end = enabled) {
+            return;
         }
-        cx.notify();
+        if !enabled {
+            self.clear_call_reminder();
+            self.call_reminder = call_reminder::CallReminder::default();
+        } else if self.capture.is_some()
+            && let Some(notifications) = &self.call_notifications
+        {
+            notifications.request_permission();
+        }
     }
 
     fn set_vad_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
-        let mut settings = self.settings.clone();
-        settings.vad_enabled = Some(enabled);
-        match self.library.save_settings(&settings) {
-            Ok(()) => self.settings = settings,
-            Err(error) => self.report(error),
-        }
-        cx.notify();
+        self.update_settings(cx, |settings| settings.vad_enabled = Some(enabled));
     }
 
     fn set_transcription_mode(&mut self, mode: TranscriptionMode, cx: &mut Context<Self>) {
         if self.settings.transcription_mode == mode {
             return;
         }
-        let mut settings = self.settings.clone();
-        settings.transcription_mode = mode;
-        match self.library.save_settings(&settings) {
-            Ok(()) => self.settings = settings,
-            Err(error) => self.report(error),
-        }
-        cx.notify();
+        self.update_settings(cx, |settings| settings.transcription_mode = mode);
     }
 
     fn set_theme(&mut self, dark: bool, window: &mut Window, cx: &mut Context<Self>) {
-        self.settings.dark = Some(dark);
-        theme::apply(Some(dark), window, cx);
-        self.save_settings(cx);
+        if self.update_settings(cx, |settings| settings.dark = Some(dark)) {
+            theme::apply(Some(dark), window, cx);
+        }
     }
 
     fn edit(&self, target: Edit, initial: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -1619,9 +1693,11 @@ impl Workspace {
             return false;
         }
         self.refresh_meeting_search(cx);
-        if let Some(viewport) = self.transcript_viewports.read(cx).get(&id) {
-            viewport.remeasure();
-        }
+        self.transcript_viewports.update(cx, |viewports, _| {
+            if let Some(viewport) = viewports.get_mut(&id) {
+                viewport.remeasure();
+            }
+        });
         if self.selected == Some(id) && self.transcript_search_open {
             self.refresh_transcript_search(cx);
         }
@@ -1700,7 +1776,8 @@ impl Workspace {
                         this.transcript_viewports.update(cx, |viewports, _| {
                             viewports.remove(&id);
                         });
-                        this.selected = this.meetings.first().map(|meeting| meeting.id);
+                        this.selected = None;
+                        this.select(this.meetings.first().map(|meeting| meeting.id), window, cx);
                         this.tab = Tab::Transcript;
                         cx.notify();
                         true
@@ -1853,12 +1930,12 @@ impl Workspace {
                 executor.timer(Duration::from_millis(250)).await;
                 let active = weak
                     .update_in(cx, |this, window, cx| {
-                        if this
-                            .capture
-                            .as_ref()
-                            .is_some_and(|(_, capture)| capture.writer_stopped())
-                        {
-                            this.finish(window, cx);
+                        if let Some((_, capture)) = &mut this.capture {
+                            if capture.writer_stopped() {
+                                this.finish(window, cx);
+                            } else {
+                                capture.sample_levels();
+                            }
                         }
                         if this
                             .pending_save

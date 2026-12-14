@@ -2,7 +2,7 @@
 
 Reuniones graba el micrófono y el audio de Microsoft Teams en macOS. Transcribe en español en tu Mac y te permite saltar a la grabación desde el texto, un resumen o un marcador.
 
-[Descargar Reuniones 0.1.6 para Apple Silicon](https://github.com/kevinvargasl/teams-notes-app/releases/download/0.1.6/Reuniones-0.1.6-macos-arm64.zip)
+[Descargar Reuniones 0.1.7 para Apple Silicon](https://github.com/kevinvargasl/teams-notes-app/releases/download/0.1.7/Reuniones-0.1.7-macos-arm64.zip)
 
 ![Reuniones con la biblioteca, el reproductor y una transcripción con tiempos](assets/screenshots/transcripcion.png)
 
@@ -64,7 +64,7 @@ flowchart TD
 
 - Captura simultánea del micrófono y del audio de Teams, también con auriculares.
 - Pistas separadas y sincronizadas, más una mezcla para reproducirlas juntas.
-- Pausa, reanudación, contador de tiempo e indicadores de señal.
+- Pausa, reanudación, contador de tiempo y medidores de audio independientes para el micrófono y Teams.
 - El botón de micrófono silencia tu voz únicamente en la grabación de Reuniones.
 - Avisos si no hay señal o se interrumpe la captura.
 - Guardado del audio pendiente al salir de la aplicación.
@@ -90,7 +90,7 @@ El buscador no filtra resúmenes, marcadores ni fechas. La reordenación se desa
 ### Transcripción
 
 - Procesamiento local en español con Whisper large-v3-turbo (`q5_0`) y aceleración mediante la GPU del Mac.
-- Texto seleccionable con tiempos por bloque. Usa el lápiz para corregir el texto y la papelera para eliminar un bloque. **Mostrar tiempos y acciones** controla la visibilidad de los tiempos y ambos botones.
+- Texto seleccionable con tiempos por bloque. Usa el menú **…** de cada bloque para editarlo o eliminarlo. Desactiva **Mostrar tiempos** para ocultar las marcas de tiempo.
 - Búsqueda con `⌘F`, resaltado de coincidencias y navegación con `Enter` y `Mayús+Enter`.
 - Regeneración desde los audios guardados, con confirmación. La transcripción anterior se conserva si el proceso falla.
 

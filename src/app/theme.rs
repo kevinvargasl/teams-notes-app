@@ -16,7 +16,7 @@ pub(super) fn apply(dark: Option<bool>, window: &mut Window, cx: &mut App) {
         theme.font_size = px(16.);
         theme.radius = px(8.);
         theme.radius_lg = px(12.);
-        theme.focus_ring = false;
+        theme.focus_ring = true;
 
         let dark = theme.mode.is_dark();
         let (canvas, surface, sidebar, foreground, muted, border, input_border, hover) = if dark {
@@ -25,7 +25,7 @@ pub(super) fn apply(dark: Option<bool>, window: &mut Window, cx: &mut App) {
             )
         } else {
             (
-                0xffffff, 0xffffff, 0xf9fafb, 0x111827, 0x4b5563, 0xe5e7eb, 0x9ca3af, 0xf3f4f6,
+                0xffffff, 0xffffff, 0xf7f7f8, 0x111827, 0x4b5563, 0xe5e7eb, 0x9ca3af, 0xf3f4f6,
             )
         };
         let [
@@ -49,10 +49,10 @@ pub(super) fn apply(dark: Option<bool>, window: &mut Window, cx: &mut App) {
         ]
         .map(|hex| rgb(hex).into());
 
-        let accent = rgb(0xff6c0c).into();
-        let on_accent = rgb(0xffffff).into();
-        let primary_hover = rgb(0xff7e29).into();
-        let primary_pressed = rgb(0xda5a0d).into();
+        let accent = rgb(if dark { 0xff914d } else { 0xb73e0c }).into();
+        let on_accent = if dark { canvas } else { surface };
+        let primary_hover = rgb(if dark { 0xffa76c } else { 0x9f350b }).into();
+        let primary_pressed = rgb(if dark { 0xf78036 } else { 0x862c08 }).into();
         let colors = &mut theme.colors;
 
         colors.background = canvas;
@@ -83,7 +83,9 @@ pub(super) fn apply(dark: Option<bool>, window: &mut Window, cx: &mut App) {
         colors.button_primary_foreground = on_accent;
         colors.button_primary_hover = primary_hover;
         colors.button_primary_active = primary_pressed;
-        colors.button_danger = rgb(0xdc2626).into();
+        colors.success = rgb(if dark { 0x53d2a4 } else { 0x218261 }).into();
+        colors.danger = rgb(if dark { 0xff8585 } else { 0xb42329 }).into();
+        colors.button_danger = rgb(0xc7222c).into();
         colors.button_danger_foreground = rgb(0xffffff).into();
         colors.button_danger_hover = rgb(0xb91c1c).into();
         colors.button_danger_active = rgb(0x991b1b).into();
